@@ -4,9 +4,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from shapely import concave_hull
 from shapely.geometry import MultiPoint, Point, mapping, shape
-from shapely.ops import unary_union
+from shapely.ops import transform, unary_union
 from shapely.prepared import prep
 
 from core.metocean import lookup_forcing
@@ -35,23 +34,28 @@ class SimulationConfig:
 
 
 def load_land_mask(geojson_obj: Optional[Dict[str, Any]]):
-    """Carrega polígonos de terra de um GeoJSON e prepara estrutura espacial rápida."""
+    """Carrega polígonos de terra de um GeoJSON e retorna (prepared_geom, union_geom)."""
     if not geojson_obj:
-        return None
+        return None, None
     geoms = []
     if geojson_obj.get("type") == "FeatureCollection":
         for feat in geojson_obj.get("features", []):
             if feat.get("geometry"):
-                geoms.append(shape(feat["geometry"]))
+                g = shape(feat["geometry"])
+                geoms.append(g if g.is_valid else g.buffer(0))
     elif geojson_obj.get("type") == "Feature" and geojson_obj.get("geometry"):
-        geoms.append(shape(geojson_obj["geometry"]))
+        g = shape(geojson_obj["geometry"])
+        geoms.append(g if g.is_valid else g.buffer(0))
     elif "coordinates" in geojson_obj:
-        geoms.append(shape(geojson_obj))
+        g = shape(geojson_obj)
+        geoms.append(g if g.is_valid else g.buffer(0))
 
     if not geoms:
-        return None
+        return None, None
     merged = unary_union(geoms)
-    return prep(merged)
+    if not merged.is_valid:
+        merged = merged.buffer(0)
+    return prep(merged), merged
 
 
 def load_sensitive_areas(geojson_obj: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -105,6 +109,16 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def _round_coords(obj: Any, ndigits: int = 6) -> Any:
+    if isinstance(obj, float):
+        return round(obj, ndigits)
+    if isinstance(obj, (list, tuple)):
+        return [_round_coords(v, ndigits) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _round_coords(v, ndigits) for k, v in obj.items()}
+    return obj
+
+
 def _apply_recovery(p_status: np.ndarray, p_vol_rem: np.ndarray, rec_amount_m3: float) -> float:
     """Remove volume das partículas flutuantes e marca como recolhidas (status=2) as que zerarem."""
     if rec_amount_m3 <= 0 or len(p_status) == 0:
@@ -136,54 +150,59 @@ def _build_slick_polygon(
     lats: np.ndarray,
     oil_vol_m3: float,
     spread_factor: float,
+    land_geom=None,
 ) -> Tuple[Optional[Dict[str, Any]], float]:
     """
-    Constrói a envoltória geométrica (Concave Hull) das partículas flutuantes
-    em coordenadas métricas locais e retorna (GeoJSON, área em km²).
+    Constrói a mancha pela união de buffers locais das partículas flutuantes
+    e recorta qualquer sobreposição com terra firme, retornando (GeoJSON, área real sobre água em km²).
     """
     if len(lons) == 0 or oil_vol_m3 <= 0.01:
         return None, 0.0
 
-    lat0 = float(np.mean(lats))
-    lon0 = float(np.mean(lons))
+    if len(lons) > 400:
+        idx = np.linspace(0, len(lons) - 1, 400, dtype=int)
+        lons_s, lats_s = lons[idx], lats[idx]
+    else:
+        lons_s, lats_s = lons, lats
+
+    lat0 = float(np.mean(lats_s))
+    lon0 = float(np.mean(lons_s))
     cos_lat = max(math.cos(math.radians(lat0)), 0.1)
 
-    xs = (lons - lon0) * METERS_PER_DEG_LAT * cos_lat
-    ys = (lats - lat0) * METERS_PER_DEG_LAT
+    xs = (lons_s - lon0) * METERS_PER_DEG_LAT * cos_lat
+    ys = (lats_s - lat0) * METERS_PER_DEG_LAT
 
     pts = MultiPoint(np.column_stack([xs, ys]))
-    buffer_m = max(35.0, min(220.0, math.sqrt(max(oil_vol_m3, 1.0)) * spread_factor * 14.0))
+    radius_m = max(90.0, min(260.0, math.sqrt(max(oil_vol_m3, 1.0)) * spread_factor * 18.0))
+    poly_m = pts.buffer(radius_m, quad_segs=4).simplify(35.0, preserve_topology=True)
 
-    if len(lons) >= 4:
-        try:
-            hull = concave_hull(pts, ratio=0.38)
-        except Exception:
-            hull = pts.convex_hull
-    else:
-        hull = pts.convex_hull
+    def _m_to_deg(x, y, z=None):
+        return (lon0 + x / (METERS_PER_DEG_LAT * cos_lat), lat0 + y / METERS_PER_DEG_LAT)
 
-    poly_m = hull.buffer(buffer_m)
-    area_km2 = poly_m.area / 1e6
+    def _deg_to_m(lon, lat, z=None):
+        return ((lon - lon0) * METERS_PER_DEG_LAT * cos_lat, (lat - lat0) * METERS_PER_DEG_LAT)
 
-    def _to_lonlat_ring(coords):
-        return [
-            [
-                round(lon0 + x / (METERS_PER_DEG_LAT * cos_lat), 6),
-                round(lat0 + y / METERS_PER_DEG_LAT, 6),
-            ]
-            for x, y in coords
-        ]
+    poly_deg = transform(_m_to_deg, poly_m)
+    if not poly_deg.is_valid:
+        poly_deg = poly_deg.buffer(0)
 
-    if poly_m.geom_type == "Polygon":
-        exterior = _to_lonlat_ring(poly_m.exterior.coords)
-        geojson = {"type": "Polygon", "coordinates": [exterior]}
-    elif poly_m.geom_type == "MultiPolygon":
-        polys = [[_to_lonlat_ring(p.exterior.coords)] for p in poly_m.geoms]
-        geojson = {"type": "MultiPolygon", "coordinates": polys}
-    else:
-        geojson = mapping(poly_m)
+    if land_geom is not None:
+        poly_deg = poly_deg.difference(land_geom)
+        if poly_deg.is_empty:
+            return None, 0.0
+        if not poly_deg.is_valid:
+            poly_deg = poly_deg.buffer(0)
 
-    return geojson, round(area_km2, 4)
+    if poly_deg.geom_type == "GeometryCollection":
+        polys = [g for g in poly_deg.geoms if g.geom_type in ("Polygon", "MultiPolygon")]
+        if not polys:
+            return None, 0.0
+        poly_deg = unary_union(polys)
+
+    poly_water_m = transform(_deg_to_m, poly_deg)
+    area_km2 = poly_water_m.area / 1e6
+
+    return _round_coords(mapping(poly_deg), 6), round(area_km2, 4)
 
 
 def run_simulation(
@@ -194,7 +213,7 @@ def run_simulation(
 ) -> Dict[str, Any]:
     """Executa a simulação lagrangiana determinística hora a hora."""
     rng = np.random.default_rng(cfg.seed)
-    land_mask = load_land_mask(land_geojson)
+    land_mask, land_geom = load_land_mask(land_geojson)
     sensitive_areas = load_sensitive_areas(sensitive_geojson)
 
     dt_h = 0.25  # Sub-passo de 15 minutos
@@ -351,7 +370,7 @@ def run_simulation(
             vol_evaporado = max(0.0, cum_leaked_m3 - cum_recovered_m3 - vol_mar - vol_encalhado)
 
             slick_geojson, area_km2 = _build_slick_polygon(
-                p_lon[float_mask], p_lat[float_mask], vol_mar, cfg.oil.spread_factor
+                p_lon[float_mask], p_lat[float_mask], vol_mar, cfg.oil.spread_factor, land_geom=land_geom
             )
 
             if np.any(float_mask):
