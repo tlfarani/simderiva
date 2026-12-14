@@ -26,29 +26,40 @@ st.set_page_config(
 
 
 def _init_state():
+    base_df = default_profile_df()
     defaults = {
-        "lat": -23.8550,
-        "lon": -45.4350,
+        "lat": -23.88333,
+        "lon": -45.46667,
         "last_click_key": None,
         "scenario_name": "Novo Cenário",
         "oil_name": "Óleo Combustível Marítimo (Bunker / MF-380)",
         "discharge_mode": "Contínuo",
-        "volume_m3": 100.0,
+        "volume_m3": 350.0,
         "leak_rate_m3_h": 35.0,
-        "discharge_duration_h": 20.0,
-        "sim_hours": 24,
-        "n_particles": 800,
-        "seed": 42,
+        "discharge_duration_h": 10.0,
+        "sim_hours": 14,
+        "n_particles": 1000,
+        "seed": 2027,
         "wind_factor_pct": 3.0,
-        "deflection_deg": 15.0,
+        "deflection_deg": 5.0,
         "diffusivity": 6.0,
-        "profile_df": default_profile_df(),
+        "profile_base_df": base_df.copy(),
+        "profile_df": base_df.copy(),
+        "profile_editor_ver": 0,
         "sim_result": None,
         "metocean_msg": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _set_profile_base(df: pd.DataFrame):
+    """Atualiza a tabela-base e força remonte limpo do st.data_editor."""
+    clean = df.copy().reset_index(drop=True)
+    st.session_state.profile_base_df = clean
+    st.session_state.profile_df = clean.copy()
+    st.session_state.profile_editor_ver += 1
 
 
 def _load_optional_local_geojson(filename: str) -> Optional[Dict[str, Any]]:
@@ -76,7 +87,6 @@ PAPOSS_LABELS = {
 
 
 def _classify_paposs_feature(camada_origem: str):
-    # Ordena do prefixo mais longo para o mais curto (evita AnexoI casar com AnexoII/IX/XIII)
     for prefix in sorted(PAPOSS_LABELS.keys(), key=len, reverse=True):
         if camada_origem.startswith(prefix):
             return PAPOSS_LABELS[prefix]
@@ -88,7 +98,7 @@ def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
         "poligonal": folium.FeatureGroup(name="PAPOSS — Poligonal Marítima", show=True),
         "bacia": folium.FeatureGroup(name="PAPOSS — Bacia de Evolução", show=True),
         "fundeio": folium.FeatureGroup(name="PAPOSS — Fundeadouros Barra Sul (2 a 5)", show=True),
-        "pratico": folium.FeatureGroup(name="PAPOSS — Pontos de Prático", show=False),
+        "pratico": folium.FeatureGroup(name="PAPOSS — Pontos de Prático", show=True),
         "terra": folium.FeatureGroup(name="PAPOSS — Áreas Terrestres (1 a 5)", show=False),
     }
     styles = {
@@ -185,7 +195,7 @@ def _apply_scenario_dict(data: Dict[str, Any]):
         if k in data:
             st.session_state[k] = data[k]
     if "profile" in data and isinstance(data["profile"], list):
-        st.session_state.profile_df = pd.DataFrame(data["profile"])
+        _set_profile_base(pd.DataFrame(data["profile"]))
     st.session_state.sim_result = None
 
 
@@ -285,6 +295,59 @@ with st.sidebar:
 
     run_clicked = st.button("Executar Simulação", type="primary", use_container_width=True)
 
+# ======================== ABAS (ordem visual preservada) ========================
+tab_map, tab_profile, tab_charts, tab_export = st.tabs(
+    ["Mapa e Evolução", "Forçantes e Recolhimento", "Balanço de Massa e ETAs", "Exportar / Verdade de Campo"]
+)
+
+# Avalia tab_profile antes da execução para capturar qualquer edição imediatamente
+with tab_profile:
+    st.subheader("Perfil Horário de Vento, Corrente e Taxa de Recolhimento")
+    st.caption(
+        "Convenções: Vento = direção DE ONDE sopra (0°=N, 90°=E, 180°=S, 225°=SW). "
+        "Corrente = direção PARA ONDE flui (45°=NE, 225°=SW). "
+        "Cada linha vale a partir daquela hora até a linha seguinte."
+    )
+
+    col_api, col_reset = st.columns([2, 1])
+    if col_api.button("Puxar previsão em tempo real (Open-Meteo) para o ponto atual", use_container_width=True):
+        try:
+            with st.spinner("Consultando Open-Meteo..."):
+                df_api, warn_msg = fetch_open_meteo_profile(
+                    st.session_state.lat, st.session_state.lon, int(st.session_state.sim_hours)
+                )
+            _set_profile_base(df_api)
+            st.session_state.metocean_msg = warn_msg
+            st.success("Perfil horário preenchido com a previsão atual.")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Falha ao consultar Open-Meteo: {e}")
+
+    if col_reset.button("Restaurar tabela padrão", use_container_width=True):
+        _set_profile_base(default_profile_df())
+        st.session_state.metocean_msg = ""
+        st.rerun()
+
+    if st.session_state.metocean_msg:
+        st.warning(st.session_state.metocean_msg)
+
+    edited_df = st.data_editor(
+        st.session_state.profile_base_df,
+        key=f"profile_editor_{st.session_state.profile_editor_ver}",
+        num_rows="dynamic",
+        use_container_width=True,
+        column_config={
+            "hora": st.column_config.NumberColumn("A partir de (T+h)", min_value=0, step=1),
+            "vento_nos": st.column_config.NumberColumn("Vento (nós)", min_value=0.0, step=1.0),
+            "vento_dir_origem": st.column_config.NumberColumn("Vento de (°)", min_value=0.0, max_value=360.0, step=5.0),
+            "corrente_nos": st.column_config.NumberColumn("Corrente (nós)", min_value=0.0, step=0.1),
+            "corrente_dir_destino": st.column_config.NumberColumn("Corrente para (°)", min_value=0.0, max_value=360.0, step=5.0),
+            "onda_m": st.column_config.NumberColumn("Onda (m)", min_value=0.0, step=0.2),
+            "recolhimento_m3_h": st.column_config.NumberColumn("Recolhimento (m³/h)", min_value=0.0, step=5.0),
+        },
+    )
+    st.session_state.profile_df = edited_df
+
 # ======================== EXECUÇÃO ========================
 if run_clicked:
     cfg = SimulationConfig(
@@ -310,63 +373,13 @@ if run_clicked:
             sensitive_geojson=sens_geojson,
         )
 
-# ======================== ÁREA PRINCIPAL ========================
-tab_map, tab_profile, tab_charts, tab_export = st.tabs(
-    ["Mapa e Evolução", "Forçantes e Recolhimento", "Balanço de Massa e ETAs", "Exportar / Verdade de Campo"]
-)
-
-with tab_profile:
-    st.subheader("Perfil Horário de Vento, Corrente e Taxa de Recolhimento")
-    st.caption(
-        "Convenções: Vento = direção DE ONDE sopra (0°=N, 90°=E, 180°=S, 225°=SW). "
-        "Corrente = direção PARA ONDE flui (45°=NE, 225°=SW). "
-        "Cada linha vale a partir daquela hora até a linha seguinte."
-    )
-
-    col_api, col_reset = st.columns([2, 1])
-    if col_api.button("Puxar previsão em tempo real (Open-Meteo) para o ponto atual", use_container_width=True):
-        try:
-            with st.spinner("Consultando Open-Meteo..."):
-                df_api, warn_msg = fetch_open_meteo_profile(
-                    st.session_state.lat, st.session_state.lon, int(st.session_state.sim_hours)
-                )
-            st.session_state.profile_df = df_api
-            st.session_state.metocean_msg = warn_msg
-            st.success("Perfil horário preenchido com a previsão atual.")
-            st.rerun()
-        except Exception as e:
-            st.error(f"Falha ao consultar Open-Meteo: {e}")
-
-    if col_reset.button("Restaurar tabela padrão", use_container_width=True):
-        st.session_state.profile_df = default_profile_df()
-        st.session_state.metocean_msg = ""
-        st.rerun()
-
-    if st.session_state.metocean_msg:
-        st.warning(st.session_state.metocean_msg)
-
-    edited_df = st.data_editor(
-        st.session_state.profile_df,
-        num_rows="dynamic",
-        use_container_width=True,
-        column_config={
-            "hora": st.column_config.NumberColumn("A partir de (T+h)", min_value=0, step=1),
-            "vento_nos": st.column_config.NumberColumn("Vento (nós)", min_value=0.0, step=1.0),
-            "vento_dir_origem": st.column_config.NumberColumn("Vento de (°)", min_value=0.0, max_value=360.0, step=5.0),
-            "corrente_nos": st.column_config.NumberColumn("Corrente (nós)", min_value=0.0, step=0.1),
-            "corrente_dir_destino": st.column_config.NumberColumn("Corrente para (°)", min_value=0.0, max_value=360.0, step=5.0),
-            "onda_m": st.column_config.NumberColumn("Onda (m)", min_value=0.0, step=0.2),
-            "recolhimento_m3_h": st.column_config.NumberColumn("Recolhimento (m³/h)", min_value=0.0, step=5.0),
-        },
-    )
-    st.session_state.profile_df = edited_df
-
+# ======================== MAPA ========================
 with tab_map:
     result = st.session_state.sim_result
     selected_hour = 0
     if result:
         max_h = max(result["snapshots"].keys())
-        selected_hour = st.slider("Inspecionar instante da simulação (T+h)", 0, max_h, min(6, max_h))
+        selected_hour = st.slider("Inspecionar instante da simulação (T+h)", 0, max_h, min(5, max_h))
         snap = result["snapshots"][selected_hour]
 
         m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -379,7 +392,6 @@ with tab_map:
     else:
         st.info("Clique no mapa para definir o ponto de origem, ajuste os parâmetros e clique em **Executar Simulação**.")
 
-    # Construção do mapa Folium
     m = folium.Map(location=[st.session_state.lat, st.session_state.lon], zoom_start=12, tiles=None)
     folium.TileLayer("OpenStreetMap", name="Mapa Base (OSM)").add_to(m)
     folium.TileLayer(
@@ -461,6 +473,7 @@ with tab_map:
             st.session_state.lon = click_lon
             st.rerun()
 
+# ======================== GRÁFICOS E ETAs ========================
 with tab_charts:
     result = st.session_state.sim_result
     if not result:
@@ -497,6 +510,7 @@ with tab_charts:
         st.subheader("Tabela de Marcos Horários")
         st.dataframe(df_sum, use_container_width=True, hide_index=True)
 
+# ======================== EXPORTAÇÃO ========================
 with tab_export:
     st.subheader("Salvar Cenário e Exportar Resultados")
     scen_json = json.dumps(_current_scenario_dict(), ensure_ascii=False, indent=2).encode("utf-8")
