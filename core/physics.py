@@ -174,7 +174,11 @@ def _build_slick_polygon(
 
     pts = MultiPoint(np.column_stack([xs, ys]))
     radius_m = max(90.0, min(260.0, math.sqrt(max(oil_vol_m3, 1.0)) * spread_factor * 18.0))
-    poly_m = pts.buffer(radius_m, quad_segs=4).simplify(35.0, preserve_topology=True)
+    poly_m = (
+    pts.buffer(radius_m * 1.35, quad_segs=8)
+    .buffer(-radius_m * 0.35, quad_segs=8)
+    .simplify(20.0, preserve_topology=True)
+    )
 
     def _m_to_deg(x, y, z=None):
         return (lon0 + x / (METERS_PER_DEG_LAT * cos_lat), lat0 + y / METERS_PER_DEG_LAT)
