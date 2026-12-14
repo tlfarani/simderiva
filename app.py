@@ -57,6 +57,78 @@ def _load_optional_local_geojson(filename: str) -> Optional[Dict[str, Any]]:
         return json.loads(path.read_text(encoding="utf-8"))
     return None
 
+PAPOSS_LABELS = {
+    "AnexoVII": ("Poligonal Marítima (Anexo VII)", "poligonal"),
+    "AnexoVIII": ("Bacia de Evolução (Anexo VIII)", "bacia"),
+    "AnexoII": ("Área de Fundeio 2 — Barra Sul (Anexo II)", "fundeio"),
+    "AnexoIII": ("Área de Fundeio 3 — Barra Sul (Anexo III)", "fundeio"),
+    "AnexoIV": ("Área de Fundeio 4 — Barra Sul (Anexo IV)", "fundeio"),
+    "AnexoV": ("Área de Fundeio 5 — Barra Sul (Anexo V)", "fundeio"),
+    "AnexoI": ("Prático — Entrada Norte (Anexo I)", "pratico"),
+    "AnexoVI": ("Prático — Entrada Sul (Anexo VI)", "pratico"),
+    "AnexoIX": ("Área 1 — Porto de São Sebastião (Anexo IX)", "terra"),
+    "AnexoX": ("Área 2 — Embarque das Balsas (Anexo X)", "terra"),
+    "AnexoXI": ("Área 3 — OGMO e ANVISA (Anexo XI)", "terra"),
+    "AnexoXII": ("Área 4 — Galpão de Manutenção (Anexo XII)", "terra"),
+    "AnexoXIII": ("Área 5 — Administração do Porto (Anexo XIII)", "terra"),
+}
+
+
+def _classify_paposs_feature(camada_origem: str):
+    # Ordena do prefixo mais longo para o mais curto (evita AnexoI casar com AnexoII/IX/XIII)
+    for prefix in sorted(PAPOSS_LABELS.keys(), key=len, reverse=True):
+        if camada_origem.startswith(prefix):
+            return PAPOSS_LABELS[prefix]
+    return (camada_origem, "poligonal")
+
+
+def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
+    groups = {
+        "poligonal": folium.FeatureGroup(name="PAPOSS — Poligonal Marítima", show=True),
+        "bacia": folium.FeatureGroup(name="PAPOSS — Bacia de Evolução", show=True),
+        "fundeio": folium.FeatureGroup(name="PAPOSS — Fundeadouros Barra Sul (2 a 5)", show=True),
+        "pratico": folium.FeatureGroup(name="PAPOSS — Pontos de Prático", show=False),
+        "terra": folium.FeatureGroup(name="PAPOSS — Áreas Terrestres (1 a 5)", show=False),
+    }
+    styles = {
+        "poligonal": {"color": "#DC2626", "weight": 2.5, "dashArray": "8, 4", "fillColor": "#DC2626", "fillOpacity": 0.03},
+        "bacia": {"color": "#7C3AED", "weight": 2.0, "fillColor": "#8B5CF6", "fillOpacity": 0.14},
+        "fundeio": {"color": "#0284C7", "weight": 2.0, "fillColor": "#38BDF8", "fillOpacity": 0.18},
+        "pratico": {"color": "#D97706", "weight": 2.0, "fillColor": "#F59E0B", "fillOpacity": 0.25},
+        "terra": {"color": "#15803D", "weight": 1.8, "fillColor": "#22C55E", "fillOpacity": 0.20},
+    }
+
+    for feat in paposs_geojson.get("features", []):
+        props = feat.get("properties") or {}
+        geom = feat.get("geometry")
+        if not geom:
+            continue
+
+        camada = str(props.get("camada_origem", ""))
+        rotulo, cat = _classify_paposs_feature(camada)
+        st_cfg = styles[cat]
+
+        if geom.get("type") == "Point":
+            lon, lat = geom["coordinates"][:2]
+            folium.CircleMarker(
+                location=[lat, lon],
+                radius=6,
+                color=st_cfg["color"],
+                fill=True,
+                fill_color=st_cfg["fillColor"],
+                fill_opacity=0.85,
+                tooltip=rotulo,
+            ).add_to(groups[cat])
+        else:
+            folium.GeoJson(
+                {"type": "Feature", "properties": {"rotulo": rotulo}, "geometry": geom},
+                style_function=lambda _, s=st_cfg: s,
+                tooltip=rotulo,
+            ).add_to(groups[cat])
+
+    for fg in groups.values():
+        fg.add_to(m)
+
 
 def _current_scenario_dict() -> Dict[str, Any]:
     return {
@@ -188,6 +260,8 @@ with st.sidebar:
         else _load_optional_local_geojson("areas_sensiveis.geojson")
     )
 
+    paposs_geojson = _load_optional_local_geojson("poligonal_paposs_oficial.geojson")
+
     if land_geojson:
         st.caption("Linha de costa ativa: detecção de encalhe habilitada.")
     else:
@@ -311,6 +385,9 @@ with tab_map:
             name="Áreas Sensíveis (SAO)",
             style_function=lambda _: {"color": "#DC2626", "weight": 2.0, "fillColor": "#EF4444", "fillOpacity": 0.25},
         ).add_to(m)
+
+    if paposs_geojson:
+    _add_paposs_layers(m, paposs_geojson)
 
     folium.Marker(
         [st.session_state.lat, st.session_state.lon],
