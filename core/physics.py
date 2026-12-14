@@ -14,6 +14,7 @@ from core.oils import OilSpec
 
 METERS_PER_DEG_LAT = 111320.0
 KNOTS_TO_MS = 0.514444
+EPS_VOL = 1e-4  # 0,1 litro: abaixo disso a partícula é considerada totalmente recolhida
 
 
 @dataclass
@@ -104,6 +105,32 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def _apply_recovery(p_status: np.ndarray, p_vol_rem: np.ndarray, rec_amount_m3: float) -> float:
+    """Remove volume das partículas flutuantes e marca como recolhidas (status=2) as que zerarem."""
+    if rec_amount_m3 <= 0 or len(p_status) == 0:
+        return 0.0
+    floating_idx = np.where((p_status == 0) & (p_vol_rem > EPS_VOL))[0]
+    if len(floating_idx) == 0:
+        return 0.0
+
+    total_float = float(np.sum(p_vol_rem[floating_idx]))
+    if total_float <= EPS_VOL:
+        p_vol_rem[floating_idx] = 0.0
+        p_status[floating_idx] = 2
+        return 0.0
+
+    removed = min(rec_amount_m3, total_float)
+    frac_keep = max(0.0, 1.0 - removed / total_float)
+    p_vol_rem[floating_idx] *= frac_keep
+
+    depleted = floating_idx[p_vol_rem[floating_idx] <= EPS_VOL]
+    if len(depleted) > 0:
+        p_vol_rem[depleted] = 0.0
+        p_status[depleted] = 2
+
+    return removed
+
+
 def _build_slick_polygon(
     lons: np.ndarray,
     lats: np.ndarray,
@@ -174,16 +201,14 @@ def run_simulation(
     dt_s = dt_h * 3600.0
     total_steps = int(cfg.sim_hours / dt_h)
 
-    # Vetores dinâmicos de partículas
     p_lon = np.empty(0, dtype=float)
     p_lat = np.empty(0, dtype=float)
     p_age_h = np.empty(0, dtype=float)
-    p_vol0 = np.empty(0, dtype=float)     # Volume inicial de óleo puro na partícula (m3)
-    p_vol_rem = np.empty(0, dtype=float)  # Volume remanescente de óleo puro (m3)
-    p_emuls_f = np.empty(0, dtype=float)  # Fração de água na emulsão (0 a max_water)
-    p_status = np.empty(0, dtype=int)     # 0=flutuando, 1=encalhada, 2=recolhida
+    p_vol0 = np.empty(0, dtype=float)
+    p_vol_rem = np.empty(0, dtype=float)
+    p_emuls_f = np.empty(0, dtype=float)
+    p_status = np.empty(0, dtype=int)  # 0=flutuando, 1=encalhada, 2=recolhida
 
-    # Parâmetros de liberação
     is_continuous = cfg.discharge_mode == "Contínuo"
     if is_continuous:
         release_steps = max(1, int(math.ceil(min(cfg.discharge_duration_h, cfg.sim_hours) / dt_h)))
@@ -204,7 +229,7 @@ def run_simulation(
         t_h = round(step * dt_h, 4)
         forcing = lookup_forcing(profile_df, t_h)
 
-        # 1) Liberação de partículas
+        # 1) Liberação de partículas e aplicação do recolhimento
         if step == 0 and not is_continuous:
             vol_step = cfg.volume_m3
             cum_leaked_m3 += vol_step
@@ -218,31 +243,15 @@ def run_simulation(
             vol_step = max(0.0, gross_step - rec_at_source)
             n_new = particles_per_step if vol_step > 0 else 0
 
-            # Se a capacidade de recolhimento superar a taxa do vazamento, remove parte do óleo flutuante
             excess_rec = max(0.0, rec_step - gross_step)
-            if excess_rec > 0 and len(p_status) > 0:
-                floating_idx = np.where(p_status == 0)[0]
-                if len(floating_idx) > 0:
-                    total_float = float(np.sum(p_vol_rem[floating_idx]))
-                    if total_float > 0:
-                        removed = min(excess_rec, total_float)
-                        frac_keep = max(0.0, 1.0 - removed / total_float)
-                        p_vol_rem[floating_idx] *= frac_keep
-                        cum_recovered_m3 += removed
+            if excess_rec > 0:
+                cum_recovered_m3 += _apply_recovery(p_status, p_vol_rem, excess_rec)
         else:
             vol_step = 0.0
             n_new = 0
-            # Recolhimento após cessar vazamento
             rec_step = forcing["recolhimento_m3_h"] * dt_h
-            if rec_step > 0 and len(p_status) > 0:
-                floating_idx = np.where(p_status == 0)[0]
-                if len(floating_idx) > 0:
-                    total_float = float(np.sum(p_vol_rem[floating_idx]))
-                    if total_float > 0:
-                        removed = min(rec_step, total_float)
-                        frac_keep = max(0.0, 1.0 - removed / total_float)
-                        p_vol_rem[floating_idx] *= frac_keep
-                        cum_recovered_m3 += removed
+            if rec_step > 0:
+                cum_recovered_m3 += _apply_recovery(p_status, p_vol_rem, rec_step)
 
         if n_new > 0 and vol_step > 0:
             jitter_x = rng.normal(0.0, 18.0, n_new)
@@ -258,12 +267,11 @@ def run_simulation(
             p_emuls_f = np.concatenate([p_emuls_f, np.zeros(n_new)])
             p_status = np.concatenate([p_status, np.zeros(n_new, dtype=int)])
 
-        # 2) Avanço físico (para step > 0)
+        # 2) Avanço físico (somente partículas flutuantes com volume > EPS_VOL)
         if step > 0 and len(p_status) > 0:
-            floating = p_status == 0
+            floating = (p_status == 0) & (p_vol_rem > EPS_VOL)
             n_f = int(np.sum(floating))
             if n_f > 0:
-                # Vetor de vento (de onde sopra -> para onde empurra, com deflexão Coriolis/Ekman)
                 wind_ms = forcing["vento_nos"] * KNOTS_TO_MS
                 wind_to_rad = math.radians(
                     (forcing["vento_dir_origem"] + 180.0 - cfg.wind_deflection_deg) % 360.0
@@ -271,13 +279,11 @@ def run_simulation(
                 u_wind = cfg.wind_drift_factor * wind_ms * math.sin(wind_to_rad)
                 v_wind = cfg.wind_drift_factor * wind_ms * math.cos(wind_to_rad)
 
-                # Vetor de corrente (já na convenção oceanográfica: para onde flui)
                 curr_ms = forcing["corrente_nos"] * KNOTS_TO_MS
                 curr_to_rad = math.radians(forcing["corrente_dir_destino"] % 360.0)
                 u_curr = curr_ms * math.sin(curr_to_rad)
                 v_curr = curr_ms * math.cos(curr_to_rad)
 
-                # Difusão turbulenta (Random Walk) amplificada por onda e espalhamento
                 wave_boost = 1.0 + 0.35 * max(0.0, forcing["onda_m"])
                 sigma_m = math.sqrt(2.0 * cfg.diffusivity_m2_s * wave_boost * cfg.oil.spread_factor * dt_s)
 
@@ -288,13 +294,11 @@ def run_simulation(
                 cand_lon = p_lon[floating] + dlon
                 cand_lat = p_lat[floating] + dlat
 
-                # Checagem de encalhe na linha de costa (se GeoJSON fornecido)
                 new_status = np.zeros(n_f, dtype=int)
                 if land_mask is not None:
                     for i in range(n_f):
                         if land_mask.contains(Point(cand_lon[i], cand_lat[i])):
                             new_status[i] = 1
-                            # Mantém a partícula encostada na borda da água
                             cand_lon[i] = p_lon[floating][i]
                             cand_lat[i] = p_lat[floating][i]
 
@@ -302,27 +306,24 @@ def run_simulation(
                 p_lat[floating] = cand_lat
                 p_status[floating] = new_status
 
-                # Intemperismo (evaporação e emulsificação) nas partículas ainda flutuando
-                still_float = p_status == 0
+                still_float = (p_status == 0) & (p_vol_rem > EPS_VOL)
                 if np.any(still_float):
                     p_age_h[still_float] += dt_h
                     wind_factor = 1.0 + 0.03 * forcing["vento_nos"]
-                    # Fração evaporada acumulada pela idade
                     evap_frac = cfg.oil.evap_max_frac * (
                         1.0 - np.exp(-cfg.oil.evap_rate_h * wind_factor * p_age_h[still_float])
                     )
                     target_rem = p_vol0[still_float] * (1.0 - evap_frac)
                     p_vol_rem[still_float] = np.minimum(p_vol_rem[still_float], target_rem)
 
-                    # Emulsificação acelerada por vento e onda
                     energy = max(0.2, (forcing["vento_nos"] / 15.0) * (1.0 + 0.5 * forcing["onda_m"]))
                     p_emuls_f[still_float] = cfg.oil.emuls_max_water * (
                         1.0 - np.exp(-cfg.oil.emuls_rate_h * energy * p_age_h[still_float])
                     )
 
-        # 3) Checagem de toque em áreas sensíveis (ETA)
+        # 3) Checagem de toque em áreas sensíveis (somente partículas com óleo real)
         if sensitive_areas and len(p_lon) > 0:
-            active_mask = (p_status == 0) | (p_status == 1)
+            active_mask = ((p_status == 0) | (p_status == 1)) & (p_vol_rem > EPS_VOL)
             act_lons = p_lon[active_mask]
             act_lats = p_lat[active_mask]
             for area in sensitive_areas:
@@ -337,8 +338,8 @@ def run_simulation(
         # 4) Registro de snapshot a cada hora cheia
         if step % 4 == 0:
             h_int = int(round(t_h))
-            float_mask = p_status == 0
-            beach_mask = p_status == 1
+            float_mask = (p_status == 0) & (p_vol_rem > EPS_VOL)
+            beach_mask = (p_status == 1) & (p_vol_rem > EPS_VOL)
 
             vol_mar = float(np.sum(p_vol_rem[float_mask])) if np.any(float_mask) else 0.0
             vol_emuls = (
