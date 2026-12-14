@@ -19,7 +19,7 @@ from core.oils import OIL_LIBRARY
 from core.physics import SimulationConfig, run_simulation
 
 st.set_page_config(
-    page_title="Simulador de Deriva de Óleo — Apoio a Emergências",
+    page_title="SimDeriva — Simulador de Deriva de Óleo",
     page_icon="🛢️",
     layout="wide",
 )
@@ -56,6 +56,7 @@ def _load_optional_local_geojson(filename: str) -> Optional[Dict[str, Any]]:
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     return None
+
 
 PAPOSS_LABELS = {
     "AnexoVII": ("Poligonal Marítima (Anexo VII)", "poligonal"),
@@ -107,8 +108,9 @@ def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
         camada = str(props.get("camada_origem", ""))
         rotulo, cat = _classify_paposs_feature(camada)
         st_cfg = styles[cat]
+        gtype = geom.get("type")
 
-        if geom.get("type") == "Point":
+        if gtype == "Point":
             lon, lat = geom["coordinates"][:2]
             folium.CircleMarker(
                 location=[lat, lon],
@@ -119,6 +121,18 @@ def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
                 fill_opacity=0.85,
                 tooltip=rotulo,
             ).add_to(groups[cat])
+        elif gtype == "MultiPoint":
+            for coord in geom.get("coordinates", []):
+                lon, lat = coord[:2]
+                folium.CircleMarker(
+                    location=[lat, lon],
+                    radius=6,
+                    color=st_cfg["color"],
+                    fill=True,
+                    fill_color=st_cfg["fillColor"],
+                    fill_opacity=0.85,
+                    tooltip=rotulo,
+                ).add_to(groups[cat])
         else:
             folium.GeoJson(
                 {"type": "Feature", "properties": {"rotulo": rotulo}, "geometry": geom},
@@ -177,10 +191,10 @@ def _apply_scenario_dict(data: Dict[str, Any]):
 
 _init_state()
 
-st.title("Simulador de Deriva de Óleo no Mar")
+st.title("SimDeriva")
 st.caption(
-    "Ferramenta de triagem rápida, apoio a primeira resposta e planejamento de simulados "
-    "(motor lagrangiano 2D determinístico)."
+    "Simulador de deriva de óleo no mar para triagem rápida, apoio à primeira resposta "
+    "e planejamento de simulados (motor lagrangiano 2D determinístico)."
 )
 
 # ======================== SIDEBAR ========================
@@ -259,13 +273,15 @@ with st.sidebar:
         if sens_upload is not None
         else _load_optional_local_geojson("areas_sensiveis.geojson")
     )
-
     paposs_geojson = _load_optional_local_geojson("poligonal_paposs_oficial.geojson")
 
     if land_geojson:
         st.caption("Linha de costa ativa: detecção de encalhe habilitada.")
     else:
         st.caption("Sem linha de costa carregada: simulação em águas abertas.")
+
+    if paposs_geojson:
+        st.caption("Poligonal oficial do PAPOSS carregada (13 camadas).")
 
     run_clicked = st.button("Executar Simulação", type="primary", use_container_width=True)
 
@@ -387,7 +403,7 @@ with tab_map:
         ).add_to(m)
 
     if paposs_geojson:
-    _add_paposs_layers(m, paposs_geojson)
+        _add_paposs_layers(m, paposs_geojson)
 
     folium.Marker(
         [st.session_state.lat, st.session_state.lon],
@@ -487,7 +503,7 @@ with tab_export:
     st.download_button(
         "Salvar Configuração do Cenário (.json)",
         data=scen_json,
-        file_name="cenario_deriva.json",
+        file_name="simderiva_cenario.json",
         mime="application/json",
         use_container_width=True,
     )
@@ -498,21 +514,21 @@ with tab_export:
         e1.download_button(
             "Baixar Manchas (.geojson — QGIS)",
             data=to_geojson_bytes(result, st.session_state.lat, st.session_state.lon),
-            file_name="manchas_deriva.geojson",
+            file_name="simderiva_manchas.geojson",
             mime="application/geo+json",
             use_container_width=True,
         )
         e2.download_button(
             "Baixar Manchas (.kml — Google Earth)",
             data=to_kml_bytes(result, st.session_state.lat, st.session_state.lon, st.session_state.oil_name),
-            file_name="manchas_deriva.kml",
+            file_name="simderiva_manchas.kml",
             mime="application/vnd.google-earth.kml+xml",
             use_container_width=True,
         )
         e3.download_button(
             "Baixar Tabela de Marcos (.csv)",
             data=to_csv_bytes(result["summary_df"]),
-            file_name="marcos_horarios.csv",
+            file_name="simderiva_marcos.csv",
             mime="text/csv",
             use_container_width=True,
         )
@@ -523,7 +539,7 @@ with tab_export:
             data=to_field_truth_package_bytes(
                 _current_scenario_dict(), result, st.session_state.lat, st.session_state.lon
             ),
-            file_name="pacote_verdade_campo.json",
+            file_name="simderiva_verdade_campo.json",
             mime="application/json",
             type="primary",
             use_container_width=True,
