@@ -1,4 +1,5 @@
 import json
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -16,6 +17,15 @@ from core.exporters import (
 )
 from core.metocean import default_profile_df, fetch_open_meteo_profile
 from core.oils import OIL_LIBRARY
+from core.pdf_report import (
+    ReportOptions,
+    build_complete_booklet_pdf_bytes,
+    build_injects_zip_bytes,
+    build_single_hour_pdf_bytes,
+    build_storyboard_png_zip_bytes,
+    format_file_stamp,
+    format_hour_label,
+)
 from core.physics import SimulationConfig, run_simulation
 
 st.set_page_config(
@@ -28,10 +38,15 @@ st.set_page_config(
 def _init_state():
     base_df = default_profile_df()
     defaults = {
+        # Defaults neutros (sem dados específicos de exercícios sigilosos)
         "lat": -23.81500,
         "lon": -45.39000,
         "last_click_key": None,
         "scenario_name": "Novo Cenário",
+        "use_t0": False,
+        "t0_date": date.today(),
+        "t0_time": time(8, 0),
+        "is_exercise": True,
         "oil_name": "Óleo Combustível Marítimo (Bunker / MF-380)",
         "discharge_mode": "Contínuo",
         "volume_m3": 50.0,
@@ -47,11 +62,19 @@ def _init_state():
         "profile_df": base_df.copy(),
         "profile_editor_ver": 0,
         "sim_result": None,
+        "selected_hour": 0,
         "metocean_msg": "",
+        "export_cache": {},
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _get_t0_datetime() -> Optional[datetime]:
+    if not st.session_state.use_t0:
+        return None
+    return datetime.combine(st.session_state.t0_date, st.session_state.t0_time)
 
 
 def _set_profile_base(df: pd.DataFrame):
@@ -155,8 +178,12 @@ def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
 
 
 def _current_scenario_dict() -> Dict[str, Any]:
+    t0_dt = _get_t0_datetime()
     return {
         "scenario_name": st.session_state.scenario_name,
+        "use_t0": bool(st.session_state.use_t0),
+        "t0_iso": t0_dt.isoformat() if t0_dt else None,
+        "is_exercise": bool(st.session_state.is_exercise),
         "lat": float(st.session_state.lat),
         "lon": float(st.session_state.lon),
         "oil_name": st.session_state.oil_name,
@@ -177,6 +204,8 @@ def _current_scenario_dict() -> Dict[str, Any]:
 def _apply_scenario_dict(data: Dict[str, Any]):
     scalar_keys = [
         "scenario_name",
+        "use_t0",
+        "is_exercise",
         "lat",
         "lon",
         "oil_name",
@@ -194,9 +223,51 @@ def _apply_scenario_dict(data: Dict[str, Any]):
     for k in scalar_keys:
         if k in data:
             st.session_state[k] = data[k]
+
+    if data.get("t0_iso"):
+        try:
+            dt = datetime.fromisoformat(str(data["t0_iso"]))
+            st.session_state.use_t0 = True
+            st.session_state.t0_date = dt.date()
+            st.session_state.t0_time = dt.time().replace(second=0, microsecond=0)
+        except ValueError:
+            pass
+
     if "profile" in data and isinstance(data["profile"], list):
         _set_profile_base(pd.DataFrame(data["profile"]))
+
+    st.session_state.last_click_key = None
     st.session_state.sim_result = None
+    st.session_state.export_cache = {}
+
+
+def _enrich_summary_df(summary_df: pd.DataFrame, t0_dt: Optional[datetime]) -> pd.DataFrame:
+    df = summary_df.copy()
+    if t0_dt is not None:
+        df.insert(
+            1,
+            "Data/Hora Real",
+            df["Hora (T+h)"].apply(lambda h: (t0_dt + timedelta(hours=int(h))).strftime("%d/%m/%Y %H:%M")),
+        )
+    return df
+
+
+def _enrich_etas_df(etas: list, t0_dt: Optional[datetime]) -> pd.DataFrame:
+    df = pd.DataFrame(etas)
+    if df.empty or t0_dt is None:
+        return df
+
+    def _fmt_eta(v):
+        if v is None or (isinstance(v, str) and "Não" in v):
+            return "Não atingida"
+        try:
+            dt = t0_dt + timedelta(hours=float(str(v).replace(",", ".")))
+            return dt.strftime("%d/%m/%Y %H:%M")
+        except ValueError:
+            return "-"
+
+    df["Data/Hora Prevista"] = df["ETA (T+h)"].apply(_fmt_eta)
+    return df
 
 
 _init_state()
@@ -209,17 +280,33 @@ st.caption(
 
 # ======================== SIDEBAR ========================
 with st.sidebar:
-    st.header("1. Cenário")
+    st.header("1. Cenário e Relógio (T0)")
     st.session_state.scenario_name = st.text_input("Nome do cenário", value=st.session_state.scenario_name)
 
-    uploaded_scenario = st.file_uploader("Carregar cenário salvo (.json)", type=["json"], key="upl_scen")
-    if uploaded_scenario is not None and st.button("Aplicar cenário carregado", use_container_width=True):
-        try:
-            _apply_scenario_dict(json.loads(uploaded_scenario.read().decode("utf-8")))
-            st.success("Cenário carregado.")
-            st.rerun()
-        except Exception as e:
-            st.error(f"Erro ao ler cenário: {e}")
+    st.session_state.use_t0 = st.checkbox(
+        "Definir data e hora reais de T0",
+        value=bool(st.session_state.use_t0),
+        help="Converte T+h para data e hora reais em mapas, tabelas, boletins PDF e storyboard.",
+    )
+    if st.session_state.use_t0:
+        tc1, tc2 = st.columns(2)
+        st.session_state.t0_date = tc1.date_input("Data T0", value=st.session_state.t0_date, format="DD/MM/YYYY")
+        st.session_state.t0_time = tc2.time_input("Hora T0", value=st.session_state.t0_time, step=900)
+
+    st.session_state.is_exercise = st.checkbox(
+        "Marcar como Exercício Simulado (tarja no PDF/PNG)",
+        value=bool(st.session_state.is_exercise),
+    )
+
+    with st.expander("Carregar cenário salvo (.json)"):
+        uploaded_scenario = st.file_uploader("Selecionar arquivo .json", type=["json"], key="upl_scen")
+        if uploaded_scenario is not None and st.button("Aplicar cenário carregado", use_container_width=True):
+            try:
+                _apply_scenario_dict(json.loads(uploaded_scenario.read().decode("utf-8")))
+                st.success("Cenário carregado.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Erro ao ler cenário: {e}")
 
     st.divider()
     st.header("2. Ponto do Vazamento")
@@ -295,12 +382,14 @@ with st.sidebar:
 
     run_clicked = st.button("Executar Simulação", type="primary", use_container_width=True)
 
-# ======================== ABAS (ordem visual preservada) ========================
+t0_dt = _get_t0_datetime()
+
+# ======================== ABAS ========================
 tab_map, tab_profile, tab_charts, tab_export = st.tabs(
-    ["Mapa e Evolução", "Forçantes e Recolhimento", "Balanço de Massa e ETAs", "Exportar / Verdade de Campo"]
+    ["Mapa e Evolução", "Forçantes e Recolhimento", "Balanço de Massa e ETAs", "Exportar / Boletins PDF"]
 )
 
-# Avalia tab_profile antes da execução para capturar qualquer edição imediatamente
+# Avalia tab_profile antes da execução para capturar edições imediatamente
 with tab_profile:
     st.subheader("Perfil Horário de Vento, Corrente e Taxa de Recolhimento")
     st.caption(
@@ -372,6 +461,7 @@ if run_clicked:
             land_geojson=land_geojson,
             sensitive_geojson=sens_geojson,
         )
+        st.session_state.export_cache = {}
 
 # ======================== MAPA ========================
 with tab_map:
@@ -379,8 +469,13 @@ with tab_map:
     selected_hour = 0
     if result:
         max_h = max(result["snapshots"].keys())
-        selected_hour = st.slider("Inspecionar instante da simulação (T+h)", 0, max_h, min(5, max_h))
+        default_h = min(int(st.session_state.selected_hour), max_h) if st.session_state.selected_hour else min(5, max_h)
+        selected_hour = st.slider("Inspecionar instante da simulação (T+h)", 0, max_h, default_h)
+        st.session_state.selected_hour = selected_hour
         snap = result["snapshots"][selected_hour]
+
+        if t0_dt is not None:
+            st.caption(f"Instante exibido: **{format_hour_label(t0_dt, selected_hour)}**")
 
         m1, m2, m3, m4, m5, m6 = st.columns(6)
         m1.metric("Área da Mancha", f"{snap['area_km2']:.3f} km²", f"{snap['area_ha']:.1f} ha")
@@ -445,7 +540,7 @@ with tab_map:
                     "fillOpacity": 0.60,
                 },
                 tooltip=(
-                    f"T+{selected_hour}h | Área: {snap['area_km2']:.3f} km² | "
+                    f"{format_hour_label(t0_dt, selected_hour)} | Área: {snap['area_km2']:.3f} km² | "
                     f"No mar: {snap['vol_mar_m3']:.1f} m³ | Emulsão: {snap['vol_emulsionado_m3']:.1f} m³"
                 ),
             ).add_to(m)
@@ -479,15 +574,17 @@ with tab_charts:
     if not result:
         st.info("Execute a simulação para visualizar o balanço de massa e a tabela de marcos.")
     else:
-        df_sum = result["summary_df"]
+        df_sum = _enrich_summary_df(result["summary_df"], t0_dt)
+        x_vals = df_sum["Data/Hora Real"] if t0_dt is not None else df_sum["Hora (T+h)"]
+
         fig = go.Figure()
-        fig.add_trace(go.Scatter(x=df_sum["Hora (T+h)"], y=df_sum["No Mar (m³)"], stackgroup="one", name="Óleo no Mar (m³)"))
-        fig.add_trace(go.Scatter(x=df_sum["Hora (T+h)"], y=df_sum["Encalhado (m³)"], stackgroup="one", name="Encalhado (m³)"))
-        fig.add_trace(go.Scatter(x=df_sum["Hora (T+h)"], y=df_sum["Evaporado (m³)"], stackgroup="one", name="Evaporado (m³)"))
-        fig.add_trace(go.Scatter(x=df_sum["Hora (T+h)"], y=df_sum["Recolhido (m³)"], stackgroup="one", name="Recolhido (m³)"))
+        fig.add_trace(go.Scatter(x=x_vals, y=df_sum["No Mar (m³)"], stackgroup="one", name="Óleo no Mar (m³)"))
+        fig.add_trace(go.Scatter(x=x_vals, y=df_sum["Encalhado (m³)"], stackgroup="one", name="Encalhado (m³)"))
+        fig.add_trace(go.Scatter(x=x_vals, y=df_sum["Evaporado (m³)"], stackgroup="one", name="Evaporado (m³)"))
+        fig.add_trace(go.Scatter(x=x_vals, y=df_sum["Recolhido (m³)"], stackgroup="one", name="Recolhido (m³)"))
         fig.add_trace(
             go.Scatter(
-                x=df_sum["Hora (T+h)"],
+                x=x_vals,
                 y=df_sum["Emulsionado Total (m³)"],
                 mode="lines+markers",
                 line=dict(color="#111827", width=2.5, dash="dot"),
@@ -496,7 +593,7 @@ with tab_charts:
         )
         fig.update_layout(
             title="Balanço de Massa Horário e Volume Emulsionado",
-            xaxis_title="Tempo (T+h)",
+            xaxis_title="Data/Hora Real" if t0_dt is not None else "Tempo (T+h)",
             yaxis_title="Volume (m³)",
             hovermode="x unified",
             height=420,
@@ -505,14 +602,14 @@ with tab_charts:
 
         if result["etas"]:
             st.subheader("Tempo Estimado de Chegada (ETA) em Áreas Sensíveis")
-            st.dataframe(pd.DataFrame(result["etas"]), use_container_width=True, hide_index=True)
+            st.dataframe(_enrich_etas_df(result["etas"], t0_dt), use_container_width=True, hide_index=True)
 
         st.subheader("Tabela de Marcos Horários")
         st.dataframe(df_sum, use_container_width=True, hide_index=True)
 
-# ======================== EXPORTAÇÃO ========================
+# ======================== EXPORTAÇÃO / BOLETINS PDF / STORYBOARD ========================
 with tab_export:
-    st.subheader("Salvar Cenário e Exportar Resultados")
+    st.subheader("1. Salvar Cenário e Dados Geográficos")
     scen_json = json.dumps(_current_scenario_dict(), ensure_ascii=False, indent=2).encode("utf-8")
     st.download_button(
         "Salvar Configuração do Cenário (.json)",
@@ -523,7 +620,10 @@ with tab_export:
     )
 
     result = st.session_state.sim_result
-    if result:
+    if not result:
+        st.caption("Execute uma simulação para liberar boletins PDF, imagens de storyboard e exportações geográficas.")
+    else:
+        df_export = _enrich_summary_df(result["summary_df"], t0_dt)
         e1, e2, e3 = st.columns(3)
         e1.download_button(
             "Baixar Manchas (.geojson — QGIS)",
@@ -541,13 +641,12 @@ with tab_export:
         )
         e3.download_button(
             "Baixar Tabela de Marcos (.csv)",
-            data=to_csv_bytes(result["summary_df"]),
+            data=to_csv_bytes(df_export),
             file_name="simderiva_marcos.csv",
             mime="text/csv",
             use_container_width=True,
         )
 
-        st.divider()
         st.download_button(
             "Exportar Pacote Verdade de Campo (.json — p/ futuro portal SimCell/ICS-201)",
             data=to_field_truth_package_bytes(
@@ -555,8 +654,114 @@ with tab_export:
             ),
             file_name="simderiva_verdade_campo.json",
             mime="application/json",
-            type="primary",
             use_container_width=True,
         )
-    else:
-        st.caption("Execute uma simulação para liberar as exportações geográficas e o pacote de verdade de campo.")
+
+        st.divider()
+        st.subheader("2. Boletins PDF e Imagens de Storyboard")
+        st.caption(
+            "Os boletins individuais (1 página por marco) exibem apenas as áreas atingidas até aquele horário, "
+            "sem revelar a evolução futura aos jogadores."
+        )
+
+        rc1, rc2 = st.columns(2)
+        framing_mode = rc1.selectbox(
+            "Modo de enquadramento do mapa",
+            ["Visão Geral Fixa", "Zoom Tático", "Mapa Duplo"],
+            index=0,
+            help=(
+                "Visão Geral Fixa: escala constante em todas as horas (ideal para storyboard). "
+                "Zoom Tático: foca na área ativa/encalhe daquela hora (~1:15.000–1:30.000). "
+                "Mapa Duplo: Zoom Tático principal + encarte de Visão Geral."
+            ),
+        )
+        basemap_choice = rc2.selectbox(
+            "Mapa base das imagens",
+            ["Satélite (Esri)", "Mapa Base (OSM)", "Sem Mapa Base (Vetor)"],
+            index=0,
+        )
+
+        header_subtitle = st.text_input(
+            "Subtítulo do cabeçalho dos boletins",
+            value="Boletim de Monitoramento / Sobrevoo — SimDeriva",
+        )
+
+        all_hours = sorted(result["snapshots"].keys())
+        default_sel = [h for h in all_hours if h <= min(max(all_hours), 11)]
+        selected_hours = st.multiselect(
+            "Marcos horários a incluir nos pacotes (PDF completo, Kit de Injects e Storyboard PNG)",
+            options=all_hours,
+            default=default_sel,
+            format_func=lambda h: format_hour_label(t0_dt, h),
+        )
+
+        opts = ReportOptions(
+            scenario_name=st.session_state.scenario_name,
+            oil_name=st.session_state.oil_name,
+            t0_dt=t0_dt,
+            is_exercise=bool(st.session_state.is_exercise),
+            header_subtitle=header_subtitle,
+            framing_mode=framing_mode,
+            basemap=basemap_choice,
+            dpi=180,
+        )
+
+        cur_h = int(st.session_state.selected_hour)
+        b1, b2, b3, b4 = st.columns(4)
+
+        if b1.button(f"Gerar Boletim T+{cur_h}h (PDF)", use_container_width=True):
+            with st.spinner("Renderizando mapa e montando PDF da hora atual..."):
+                st.session_state.export_cache["single_pdf"] = (
+                    f"Boletim_{format_file_stamp(t0_dt, cur_h)}.pdf",
+                    build_single_hour_pdf_bytes(
+                        result, cur_h, st.session_state.lat, st.session_state.lon,
+                        oil_spec.color_hex, opts, land_geojson, sens_geojson, paposs_geojson,
+                    ),
+                )
+
+        if b2.button("Gerar Kit de Injects (ZIP de PDFs)", use_container_width=True, disabled=not selected_hours):
+            with st.spinner(f"Gerando {len(selected_hours)} boletins PDF individuais..."):
+                st.session_state.export_cache["injects_zip"] = (
+                    "simderiva_kit_injects_pdfs.zip",
+                    build_injects_zip_bytes(
+                        result, selected_hours, st.session_state.lat, st.session_state.lon,
+                        oil_spec.color_hex, opts, land_geojson, sens_geojson, paposs_geojson,
+                    ),
+                )
+
+        if b3.button("Gerar Caderno Completo (PDF)", use_container_width=True, disabled=not selected_hours):
+            with st.spinner(f"Montando caderno completo ({len(selected_hours) + 1} páginas)..."):
+                st.session_state.export_cache["booklet_pdf"] = (
+                    "simderiva_caderno_completo.pdf",
+                    build_complete_booklet_pdf_bytes(
+                        result, selected_hours, st.session_state.lat, st.session_state.lon,
+                        oil_spec.color_hex, opts, land_geojson, sens_geojson, paposs_geojson,
+                    ),
+                )
+
+        if b4.button("Gerar Storyboard (ZIP PNGs)", type="primary", use_container_width=True, disabled=not selected_hours):
+            with st.spinner(f"Exportando {len(selected_hours)} PNGs em alta definição + manifest.json..."):
+                st.session_state.export_cache["storyboard_zip"] = (
+                    "simderiva_storyboard_pngs.zip",
+                    build_storyboard_png_zip_bytes(
+                        result, selected_hours, st.session_state.lat, st.session_state.lon,
+                        oil_spec.color_hex, opts, land_geojson, sens_geojson, paposs_geojson,
+                    ),
+                )
+
+        cache = st.session_state.export_cache
+        if cache:
+            st.success("Arquivos prontos para download:")
+            dcols = st.columns(4)
+            if "single_pdf" in cache:
+                fn, data = cache["single_pdf"]
+                dcols[0].download_button("Baixar Boletim PDF", data=data, file_name=fn, mime="application/pdf", use_container_width=True)
+            if "injects_zip" in cache:
+                fn, data = cache["injects_zip"]
+                dcols[1].download_button("Baixar Kit Injects (.zip)", data=data, file_name=fn, mime="application/zip", use_container_width=True)
+            if "booklet_pdf" in cache:
+                fn, data = cache["booklet_pdf"]
+                dcols[2].download_button("Baixar Caderno (.pdf)", data=data, file_name=fn, mime="application/pdf", use_container_width=True)
+            if "storyboard_zip" in cache:
+                fn, data = cache["storyboard_zip"]
+                dcols[3].download_button("Baixar Storyboard (.zip)", data=data, file_name=fn, mime="application/zip", use_container_width=True)
