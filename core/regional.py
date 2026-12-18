@@ -18,6 +18,7 @@ from shapely.geometry import MultiPoint, Point, mapping, shape
 from shapely.ops import transform, unary_union
 from shapely.prepared import prep
 
+from core.cmems import fetch_cmems_currents_grid
 from core.pdf_report import (
     OBS_SAR,
     OBS_TOUCH,
@@ -42,22 +43,28 @@ WEATHER_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 WEATHER_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 MARINE_API_URL = "https://marine-api.open-meteo.com/v1/marine"
 
+CURR_SRC_OPENMETEO = "Open-Meteo Marine (Padrão, gratuito)"
+CURR_SRC_CMEMS = "Copernicus Marine — CMEMS (~9 km, conta gratuita)"
+
 
 @dataclass
 class RegionalConfig:
-    mode: str = "Encadeado (Regressivo → Progressivo)"  # ou "Somente Regressivo (Hindcast)" | "Somente Progressivo (Multi-Dias)"
+    mode: str = "Encadeado (Regressivo → Progressivo)"
     ref_dt_utc: datetime = datetime(2026, 12, 17, 15, 0)
     backward_days: int = 10
     forward_days: int = 5
     n_particles: int = 600
     wind_drift_factor: float = 0.03
-    wind_deflection_deg: float = 15.0  # Deflexão à esquerda no Hemisfério Sul
-    diffusivity_m2_s: float = 18.0     # Difusividade de sub-grade em escala regional
-    grid_size: int = 5                 # Malha NxN (ex.: 5x5 = 25 nós)
-    grid_pad_deg: float = 2.5          # Margem em graus ao redor dos pontos de entrada
-    alert_buffer_km: float = 18.0      # Distância máxima para acender a Linha de Costa em Alerta
-    dt_hours: float = 1.0              # Passo de integração (1h)
+    wind_deflection_deg: float = 15.0
+    diffusivity_m2_s: float = 18.0
+    grid_size: int = 5
+    grid_pad_deg: float = 2.5
+    alert_buffer_km: float = 18.0
+    dt_hours: float = 1.0
     seed: int = 42
+    currents_source: str = CURR_SRC_OPENMETEO
+    cmems_username: Optional[str] = None
+    cmems_password: Optional[str] = None
 
 
 def _round_coords(obj: Any, ndigits: int = 5) -> Any:
@@ -71,10 +78,7 @@ def _round_coords(obj: Any, ndigits: int = 5) -> Any:
 
 
 def _fill_spatial_nans(arr: np.ndarray, default_val: float = 0.0) -> np.ndarray:
-    """
-    Preenche nós de terra (NaN) na grade 3D (T, NY, NX) propagando o nó oceânico válido
-    mais próximo para evitar NaNs na interpolação bilinear perto da costa.
-    """
+    """Preenche nós de terra (NaN) na grade 3D (T, NY, NX) propagando o nó oceânico válido mais próximo."""
     out = arr.astype(float).copy()
     if not np.isnan(out).any():
         return out
@@ -103,19 +107,16 @@ def _fill_spatial_nans(arr: np.ndarray, default_val: float = 0.0) -> np.ndarray:
 
 
 def _wind_to_uv(speed_ms: np.ndarray, dir_from_deg: np.ndarray, deflection_deg: float) -> Tuple[np.ndarray, np.ndarray]:
-    """Converte vento (DE ONDE sopra, m/s) em componentes (u, v) de destino com deflexão no HS."""
     to_rad = np.radians((dir_from_deg + 180.0 - deflection_deg) % 360.0)
     return speed_ms * np.sin(to_rad), speed_ms * np.cos(to_rad)
 
 
 def _curr_to_uv(speed_ms: np.ndarray, dir_to_deg: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Converte corrente (PARA ONDE flui, m/s) em componentes (u, v)."""
     to_rad = np.radians(dir_to_deg % 360.0)
     return speed_ms * np.sin(to_rad), speed_ms * np.cos(to_rad)
 
 
 def build_grid_bbox(seed_points: List[Tuple[float, float]], pad_deg: float = 2.5) -> Tuple[float, float, float, float]:
-    """Retorna (lat_min, lat_max, lon_min, lon_max) cobrindo os pontos iniciais com folga regional."""
     lats = [p[0] for p in seed_points]
     lons = [p[1] for p in seed_points]
     lat_min = max(-60.0, min(lats) - pad_deg)
@@ -131,16 +132,27 @@ def build_grid_bbox(seed_points: List[Tuple[float, float]], pad_deg: float = 2.5
     return round(lat_min, 3), round(lat_max, 3), round(lon_min, 3), round(lon_max, 3)
 
 
+def build_copernicus_browser_url(lat: float, lon: float, center_dt_utc: datetime, window_days: int = 2) -> str:
+    """Gera link direto do Copernicus Data Space Browser centrado na origem estimada para busca de Sentinel-1 SAR."""
+    t_from = (center_dt_utc - timedelta(days=window_days)).strftime("%Y-%m-%dT00:00:00.000Z")
+    t_to = (center_dt_utc + timedelta(days=window_days)).strftime("%Y-%m-%dT23:59:59.999Z")
+    return (
+        f"https://browser.dataspace.copernicus.eu/?zoom=9&lat={lat:.5f}&lng={lon:.5f}"
+        f"&fromTime={t_from}&toTime={t_to}&datasetId=S1_AWS_IW_VVVH"
+    )
+
+
 def fetch_open_meteo_2d_grid(
     bbox: Tuple[float, float, float, float],
     start_dt_utc: datetime,
     end_dt_utc: datetime,
     grid_size: int = 5,
     wind_deflection_deg: float = 15.0,
+    fetch_marine_currents: bool = True,
 ) -> Tuple[Dict[str, Any], str]:
     """
-    Baixa em lote (1 chamada Weather + 1 chamada Marine) a grade 2D espaço-temporal
-    (lat x lon x tempo) de vento a 10 m, correntes superficiais e altura de onda na Open-Meteo.
+    Baixa em lote a grade 2D espaço-temporal de vento (10 m) e ondas/correntes na Open-Meteo.
+    Mantém eixos de vento e corrente desacoplados para permitir substituição por CMEMS (~9 km) sem perda de resolução.
     """
     lat_min, lat_max, lon_min, lon_max = bbox
     n = max(3, min(7, int(grid_size)))
@@ -212,11 +224,13 @@ def fetch_open_meteo_2d_grid(
     v_curr = np.zeros((nt, n, n), dtype=float)
     wave_m = np.full((nt, n, n), 1.2, dtype=float)
     has_currents = False
+    curr_source = "Sem correntes (vento puro)"
 
+    m_vars = "ocean_current_velocity,ocean_current_direction,wave_height" if fetch_marine_currents else "wave_height"
     m_params = {
         "latitude": lat_str,
         "longitude": lon_str,
-        "hourly": "ocean_current_velocity,ocean_current_direction,wave_height",
+        "hourly": m_vars,
         "timezone": "UTC",
         "start_date": start_date_str,
         "end_date": end_date_str,
@@ -244,20 +258,22 @@ def fetch_open_meteo_2d_grid(
             for k_m, k_w in enumerate(mapped_pos):
                 if k_w < 0:
                     continue
-                if k_m < len(cv) and cv[k_m] is not None:
+                if fetch_marine_currents and k_m < len(cv) and cv[k_m] is not None:
                     c_spd_raw[k_w, j, i] = float(cv[k_m]) * KMH_TO_MS
-                if k_m < len(cd) and cd[k_m] is not None:
+                if fetch_marine_currents and k_m < len(cd) and cd[k_m] is not None:
                     c_dir_raw[k_w, j, i] = float(cd[k_m])
                 if k_m < len(wh) and wh[k_m] is not None:
                     wv_raw[k_w, j, i] = float(wh[k_m])
 
-        if not np.isnan(c_spd_raw).all() and not np.isnan(c_dir_raw).all():
-            c_spd_filled = _fill_spatial_nans(c_spd_raw, default_val=0.0)
-            c_dir_filled = _fill_spatial_nans(c_dir_raw, default_val=0.0)
-            u_curr, v_curr = _curr_to_uv(c_spd_filled, c_dir_filled)
-            has_currents = True
-        else:
-            warnings.append("Open-Meteo Marine sem dados de corrente para esta janela; usando deriva eólica pura.")
+        if fetch_marine_currents:
+            if not np.isnan(c_spd_raw).all() and not np.isnan(c_dir_raw).all():
+                c_spd_filled = _fill_spatial_nans(c_spd_raw, default_val=0.0)
+                c_dir_filled = _fill_spatial_nans(c_dir_raw, default_val=0.0)
+                u_curr, v_curr = _curr_to_uv(c_spd_filled, c_dir_filled)
+                has_currents = True
+                curr_source = f"Open-Meteo Marine ({n * n} nós)"
+            else:
+                warnings.append("Open-Meteo Marine sem dados de corrente para esta janela; usando deriva eólica pura.")
 
         if not np.isnan(wv_raw).all():
             wave_m = _fill_spatial_nans(wv_raw, default_val=1.2)
@@ -271,9 +287,15 @@ def fetch_open_meteo_2d_grid(
         "times_h": times_h,
         "u_wind": u_wind,
         "v_wind": v_wind,
+        "wave_m": wave_m,
+        "curr_lats": lats_1d,
+        "curr_lons": lons_1d,
+        "curr_t0_utc": t0_grid,
+        "curr_times_h": times_h,
         "u_curr": u_curr,
         "v_curr": v_curr,
-        "wave_m": wave_m,
+        "curr_source": curr_source,
+        "curr_n_nodes": n * n,
         "bbox": bbox,
         "has_currents": has_currents,
         "n_nodes": n * n,
@@ -282,27 +304,33 @@ def fetch_open_meteo_2d_grid(
     return grid, " ".join(warnings)
 
 
-def interpolate_grid_uv(
-    grid: Dict[str, Any],
+def _interp_3d_trilinear(
+    field_3d: np.ndarray,
+    lats: np.ndarray,
+    lons: np.ndarray,
+    times_h: np.ndarray,
     p_lat: np.ndarray,
     p_lon: np.ndarray,
     t_h: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Interpolação trilinear vetorizada (tempo + bilinear lat/lon) em NumPy puro."""
-    lats = grid["lats"]
-    lons = grid["lons"]
-    times_h = grid["times_h"]
+) -> np.ndarray:
+    """Interpolação trilinear (tempo + bilinear lat/lon) vetorizada em NumPy puro."""
+    if len(times_h) == 1:
+        it0, it1, wt = 0, 0, 0.0
+    else:
+        t_c = float(np.clip(t_h, times_h[0], times_h[-1]))
+        it1 = int(np.searchsorted(times_h, t_c, side="right"))
+        it1 = min(max(it1, 1), len(times_h) - 1)
+        it0 = it1 - 1
+        wt = (t_c - times_h[it0]) / max(times_h[it1] - times_h[it0], 1e-9)
 
-    t_c = float(np.clip(t_h, times_h[0], times_h[-1]))
-    it1 = int(np.searchsorted(times_h, t_c, side="right"))
-    it1 = min(max(it1, 1), len(times_h) - 1)
-    it0 = it1 - 1
-    wt = (t_c - times_h[it0]) / max(times_h[it1] - times_h[it0], 1e-9)
+    ny, nx = len(lats), len(lons)
+    if ny < 2 or nx < 2:
+        val = (1.0 - wt) * field_3d[it0, 0, 0] + wt * field_3d[it1, 0, 0]
+        return np.full(len(p_lat), float(val), dtype=float)
 
     lat_c = np.clip(p_lat, lats[0], lats[-1])
     lon_c = np.clip(p_lon, lons[0], lons[-1])
 
-    ny, nx = len(lats), len(lons)
     fy = (lat_c - lats[0]) / max(lats[-1] - lats[0], 1e-9) * (ny - 1)
     fx = (lon_c - lons[0]) / max(lons[-1] - lons[0], 1e-9) * (nx - 1)
 
@@ -318,20 +346,34 @@ def interpolate_grid_uv(
     w10 = wy * (1.0 - wx)
     w11 = wy * wx
 
-    def _interp_field(field_3d: np.ndarray) -> np.ndarray:
-        f0 = field_3d[it0]
-        f1 = field_3d[it1]
-        v0 = w00 * f0[j0, i0] + w01 * f0[j0, i1] + w10 * f0[j1, i0] + w11 * f0[j1, i1]
-        v1 = w00 * f1[j0, i0] + w01 * f1[j0, i1] + w10 * f1[j1, i0] + w11 * f1[j1, i1]
-        return (1.0 - wt) * v0 + wt * v1
+    f0 = field_3d[it0]
+    f1 = field_3d[it1]
+    v0 = w00 * f0[j0, i0] + w01 * f0[j0, i1] + w10 * f0[j1, i0] + w11 * f0[j1, i1]
+    v1 = w00 * f1[j0, i0] + w01 * f1[j0, i1] + w10 * f1[j1, i0] + w11 * f1[j1, i1]
+    return (1.0 - wt) * v0 + wt * v1
 
-    return (
-        _interp_field(grid["u_wind"]),
-        _interp_field(grid["v_wind"]),
-        _interp_field(grid["u_curr"]),
-        _interp_field(grid["v_curr"]),
-        _interp_field(grid["wave_m"]),
-    )
+
+def interpolate_grid_uv(
+    grid: Dict[str, Any],
+    p_lat: np.ndarray,
+    p_lon: np.ndarray,
+    cur_dt_utc: datetime,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Interpola vento/onda (eixo Open-Meteo) e correntes (eixo Open-Meteo ou CMEMS nativo) em cur_dt_utc."""
+    t_w_h = (cur_dt_utc - grid["t0_utc"]).total_seconds() / 3600.0
+    u_w = _interp_3d_trilinear(grid["u_wind"], grid["lats"], grid["lons"], grid["times_h"], p_lat, p_lon, t_w_h)
+    v_w = _interp_3d_trilinear(grid["v_wind"], grid["lats"], grid["lons"], grid["times_h"], p_lat, p_lon, t_w_h)
+    wv = _interp_3d_trilinear(grid["wave_m"], grid["lats"], grid["lons"], grid["times_h"], p_lat, p_lon, t_w_h)
+
+    curr_t0 = grid.get("curr_t0_utc", grid["t0_utc"])
+    curr_lats = grid.get("curr_lats", grid["lats"])
+    curr_lons = grid.get("curr_lons", grid["lons"])
+    curr_times_h = grid.get("curr_times_h", grid["times_h"])
+    t_c_h = (cur_dt_utc - curr_t0).total_seconds() / 3600.0
+
+    u_c = _interp_3d_trilinear(grid["u_curr"], curr_lats, curr_lons, curr_times_h, p_lat, p_lon, t_c_h)
+    v_c = _interp_3d_trilinear(grid["v_curr"], curr_lats, curr_lons, curr_times_h, p_lat, p_lon, t_c_h)
+    return u_w, v_w, u_c, v_c, wv
 
 
 def _prepare_land(land_geojson: Optional[Dict[str, Any]]):
@@ -354,7 +396,6 @@ def _prepare_land(land_geojson: Optional[Dict[str, Any]]):
 
 
 def _nudge_off_land(lat: float, lon: float, land_mask, land_geom) -> Tuple[float, float]:
-    """Se um toque confirmado cair sobre terra na malha simplificada, desloca para a água adjacente."""
     if land_mask is None or land_geom is None:
         return lat, lon
     if not land_mask.contains(Point(lon, lat)):
@@ -376,7 +417,6 @@ def _build_corridor_geojson(
     buffer_km: float = 4.5,
     land_geom=None,
 ) -> Optional[Dict[str, Any]]:
-    """Constrói polígono contínuo da trajetória regional (corredor) recortado fora de terra firme."""
     if len(lons) == 0:
         return None
     if len(lons) > 900:
@@ -426,10 +466,6 @@ def extract_alert_coastline(
     beached_pts: List[List[float]],
     alert_buffer_km: float = 18.0,
 ) -> Tuple[Optional[Dict[str, Any]], float]:
-    """
-    Destaca os trechos da linha de costa dentro do buffer de risco da modelagem progressiva
-    (Linha de Costa em Alerta, padrão mapa situacional IBAMA) e calcula sua extensão em km.
-    """
     if land_geom is None:
         return None, 0.0
 
@@ -482,13 +518,12 @@ def _run_lagrangian_leg(
     grid: Dict[str, Any],
     start_dt_utc: datetime,
     duration_hours: int,
-    direction: int,  # -1 = regressivo (hindcast), +1 = progressivo (forecast)
+    direction: int,
     cfg: RegionalConfig,
     land_mask=None,
     land_geom=None,
     rng: Optional[np.random.Generator] = None,
 ) -> Dict[str, Any]:
-    """Executa uma perna lagrangiana (regressiva ou progressiva) sobre a grade 2D."""
     rng = rng or np.random.default_rng(cfg.seed)
     n_seeds = len(seed_points)
     per_seed = max(20, int(round(cfg.n_particles / max(1, n_seeds))))
@@ -504,13 +539,11 @@ def _run_lagrangian_leg(
 
     p_lat = np.concatenate(p_lat_list)
     p_lon = np.concatenate(p_lon_list)
-    p_status = np.zeros(len(p_lat), dtype=int)  # 0 = água, 1 = encalhada (progressivo)
+    p_status = np.zeros(len(p_lat), dtype=int)
 
     dt_h = float(cfg.dt_hours)
     dt_s = dt_h * 3600.0
     n_steps = max(1, int(round(duration_hours / dt_h)))
-    t0_grid = grid["t0_utc"]
-    start_t_h = (start_dt_utc - t0_grid).total_seconds() / 3600.0
 
     corridor_lons: List[np.ndarray] = [p_lon.copy()]
     corridor_lats: List[np.ndarray] = [p_lat.copy()]
@@ -518,16 +551,27 @@ def _run_lagrangian_leg(
     daily_frames: List[Dict[str, Any]] = []
     beached_records: List[Dict[str, Any]] = []
 
+    cloud_stride = max(1, int(round(3.0 / dt_h)))
+    cloud_history: List[Dict[str, Any]] = [
+        {
+            "dt_utc": start_dt_utc,
+            "lats": p_lat.astype(np.float32).copy(),
+            "lons": p_lon.astype(np.float32).copy(),
+            "centroid": (float(np.mean(p_lat)), float(np.mean(p_lon))),
+        }
+    ]
+
     sample_stride = max(1, int(round(6.0 / dt_h)))
 
     for step in range(1, n_steps + 1):
-        t_cur_h = start_t_h + direction * (step - 0.5) * dt_h
+        cur_dt_mid = start_dt_utc + timedelta(hours=direction * (step - 0.5) * dt_h)
+        cur_dt_step = start_dt_utc + timedelta(hours=direction * step * dt_h)
         active = p_status == 0
         n_act = int(np.sum(active))
         if n_act == 0:
             break
 
-        u_w, v_w, u_c, v_c, wv = interpolate_grid_uv(grid, p_lat[active], p_lon[active], t_cur_h)
+        u_w, v_w, u_c, v_c, wv = interpolate_grid_uv(grid, p_lat[active], p_lon[active], cur_dt_mid)
 
         u_adv = direction * (u_c + cfg.wind_drift_factor * u_w)
         v_adv = direction * (v_c + cfg.wind_drift_factor * v_w)
@@ -544,7 +588,6 @@ def _run_lagrangian_leg(
 
         new_status = np.zeros(n_act, dtype=int)
         if land_mask is not None:
-            cur_dt_step = start_dt_utc + timedelta(hours=direction * step * dt_h)
             for idx_i in range(n_act):
                 if land_mask.contains(Point(float(cand_lon[idx_i]), float(cand_lat[idx_i]))):
                     if direction == 1:
@@ -573,6 +616,18 @@ def _run_lagrangian_leg(
         p_lat[active] = cand_lat
         p_status[active] = new_status
 
+        if step % cloud_stride == 0 or step == n_steps:
+            alive = p_status == 0
+            if np.any(alive):
+                cloud_history.append(
+                    {
+                        "dt_utc": cur_dt_step,
+                        "lats": p_lat[alive].astype(np.float32).copy(),
+                        "lons": p_lon[alive].astype(np.float32).copy(),
+                        "centroid": (float(np.mean(p_lat[alive])), float(np.mean(p_lon[alive]))),
+                    }
+                )
+
         if step % sample_stride == 0 or step == n_steps:
             alive = p_status == 0
             if np.any(alive):
@@ -581,13 +636,12 @@ def _run_lagrangian_leg(
                 centroid_track.append([float(np.mean(p_lat[alive])), float(np.mean(p_lon[alive]))])
 
         if step % int(round(24.0 / dt_h)) == 0 or step == n_steps:
-            cur_dt = start_dt_utc + timedelta(hours=direction * step * dt_h)
             alive = p_status == 0
             beached_n = int(np.sum(p_status == 1))
             daily_frames.append(
                 {
                     "passo_h": round(direction * step * dt_h, 1),
-                    "dt_utc": cur_dt.strftime("%d/%m/%Y %H:%M UTC"),
+                    "dt_utc": cur_dt_step.strftime("%d/%m/%Y %H:%M UTC"),
                     "lat_centro": round(float(np.mean(p_lat[alive])) if np.any(alive) else float(np.mean(p_lat)), 5),
                     "lon_centro": round(float(np.mean(p_lon[alive])) if np.any(alive) else float(np.mean(p_lon)), 5),
                     "pct_no_mar": round(100.0 * float(np.sum(alive)) / len(p_status), 1),
@@ -613,6 +667,7 @@ def _run_lagrangian_leg(
         "end_envelope_geojson": end_envelope,
         "end_centroid": (end_lat, end_lon),
         "centroid_track": [[round(p[0], 5), round(p[1], 5)] for p in centroid_track],
+        "cloud_history": cloud_history,
         "all_lons": all_lons,
         "all_lats": all_lats,
         "beached_records": beached_records,
@@ -627,7 +682,7 @@ def run_regional_analysis(
     extra_forward_points: Optional[List[Tuple[float, float]]] = None,
     preloaded_grid: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Orquestra a modelagem regional multi-dias em grade 2D (Regressiva, Progressiva ou Encadeada)."""
+    """Orquestra a modelagem regional multi-dias em grade 2D com correntes Open-Meteo ou Copernicus Marine (CMEMS)."""
     if not seed_points:
         raise ValueError("Informe ao menos um ponto de referência (origem ou toque confirmado).")
 
@@ -642,16 +697,38 @@ def run_regional_analysis(
     all_ref_pts = list(seed_points) + (extra_forward_points or [])
     bbox = build_grid_bbox(all_ref_pts, pad_deg=cfg.grid_pad_deg)
 
+    status_notes: List[str] = []
     if preloaded_grid is not None:
-        grid, met_msg = preloaded_grid, ""
+        grid = preloaded_grid
+        met_msg = ""
     else:
+        want_cmems = "Copernicus" in cfg.currents_source or "CMEMS" in cfg.currents_source
+        cmems_arrays = None
+        if want_cmems:
+            cmems_arrays, cmems_msg = fetch_cmems_currents_grid(
+                bbox=bbox,
+                start_dt_utc=start_dt,
+                end_dt_utc=end_dt,
+                username=cfg.cmems_username or "",
+                password=cfg.cmems_password or "",
+            )
+            if cmems_msg:
+                status_notes.append(cmems_msg)
+
         grid, met_msg = fetch_open_meteo_2d_grid(
             bbox=bbox,
             start_dt_utc=start_dt,
             end_dt_utc=end_dt,
             grid_size=cfg.grid_size,
             wind_deflection_deg=cfg.wind_deflection_deg,
+            fetch_marine_currents=(cmems_arrays is None),
         )
+        if cmems_arrays is not None:
+            grid.update(cmems_arrays)
+            grid["has_currents"] = True
+
+    if met_msg:
+        status_notes.append(met_msg)
 
     rng = np.random.default_rng(cfg.seed)
     back_res = None
@@ -675,6 +752,9 @@ def run_regional_analysis(
             "lon": back_res["end_centroid"][1],
             "dt_utc": back_res["end_dt_utc"],
             "dt_label": back_res["end_dt_utc"].strftime("%d/%m/%Y %H:%M UTC"),
+            "copernicus_browser_url": build_copernicus_browser_url(
+                back_res["end_centroid"][0], back_res["end_centroid"][1], back_res["end_dt_utc"]
+            ),
         }
 
     if do_fwd:
@@ -719,9 +799,11 @@ def run_regional_analysis(
         "grid_info": {
             "bbox": grid["bbox"],
             "n_nodes": grid["n_nodes"],
+            "curr_n_nodes": grid.get("curr_n_nodes", grid["n_nodes"]),
+            "curr_source": grid.get("curr_source", "Open-Meteo Marine"),
             "n_hours": grid["n_hours"],
             "has_currents": grid["has_currents"],
-            "warning": met_msg,
+            "warning": " ".join(status_notes),
         },
         "seed_points": seed_points,
         "backward": back_res,
@@ -732,8 +814,13 @@ def run_regional_analysis(
     }
 
 
-def regional_to_geojson_bytes(reg_result: Dict[str, Any], observations_df: Optional[pd.DataFrame] = None) -> bytes:
-    """Exporta corredores, envelope de origem, linha de costa em alerta e observações em GeoJSON para QGIS."""
+def regional_to_geojson_bytes(
+    reg_result: Dict[str, Any],
+    observations_df: Optional[pd.DataFrame] = None,
+    ais_match: Optional[Dict[str, Any]] = None,
+    top_ais: int = 5,
+) -> bytes:
+    """Exporta corredores, envelope de origem, costa em alerta, observações e trilhas AIS suspeitas em GeoJSON."""
     features: List[Dict[str, Any]] = []
 
     if reg_result.get("backward") and reg_result["backward"].get("corridor_geojson"):
@@ -811,6 +898,40 @@ def regional_to_geojson_bytes(reg_result: Dict[str, Any], observations_df: Optio
             }
         )
 
+    if ais_match and ais_match.get("summary_df") is not None and not ais_match["summary_df"].empty:
+        tracks = ais_match.get("suspect_tracks", {})
+        for _, row in ais_match["summary_df"].head(top_ais).iterrows():
+            info = tracks.get(row["vessel_key"])
+            if not info:
+                continue
+            if len(info["track_coords"]) >= 2:
+                features.append(
+                    {
+                        "type": "Feature",
+                        "properties": {
+                            "camada": "Trilha AIS Suspeita",
+                            "embarcacao": info["vessel_name"],
+                            "mmsi": info["mmsi"],
+                            "dist_min_nuvem_km": info["dist_min_km"],
+                            "encontro_utc": info["cpa_dt_utc"],
+                        },
+                        "geometry": {"type": "LineString", "coordinates": [[p[1], p[0]] for p in info["track_coords"]]},
+                    }
+                )
+            features.append(
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "camada": "CPA Navio Suspeito (AIS)",
+                        "embarcacao": info["vessel_name"],
+                        "mmsi": info["mmsi"],
+                        "dist_min_nuvem_km": info["dist_min_km"],
+                        "encontro_utc": info["cpa_dt_utc"],
+                    },
+                    "geometry": {"type": "Point", "coordinates": [info["cpa_lon"], info["cpa_lat"]]},
+                }
+            )
+
     return json.dumps({"type": "FeatureCollection", "features": features}, ensure_ascii=False, indent=2).encode("utf-8")
 
 
@@ -820,9 +941,11 @@ def render_situational_map_png(
     basemap: str = "Satélite (Esri)",
     land_geojson: Optional[Dict[str, Any]] = None,
     observations_df: Optional[pd.DataFrame] = None,
+    ais_match: Optional[Dict[str, Any]] = None,
+    top_ais: int = 5,
     dpi: int = 180,
 ) -> Tuple[bytes, str]:
-    """Gera Mapa Situacional em alta definição no padrão visual IBAMA (regressiva verde, progressiva ciano, costa em alerta amarela)."""
+    """Gera Mapa Situacional em alta definição no padrão IBAMA (com trilhas AIS suspeitas se disponíveis)."""
     obs_rows = _clean_observations(observations_df)
     mxs: List[float] = []
     mys: List[float] = []
@@ -884,9 +1007,28 @@ def render_situational_map_png(
         _plot_shapely_geom(ax, ag, edgecolor="#FACC15", linewidth=2.6, alpha=1.0, zorder=9)
         handles.append(Line2D([0], [0], color="#FACC15", lw=3.0, label=f"Linha de Costa em Alerta ({reg_result['alert_coast_km']:.0f} km)"))
 
+    if ais_match and ais_match.get("summary_df") is not None and not ais_match["summary_df"].empty:
+        tracks = ais_match.get("suspect_tracks", {})
+        plotted_ais = False
+        for _, row in ais_match["summary_df"].head(top_ais).iterrows():
+            info = tracks.get(row["vessel_key"])
+            if not info:
+                continue
+            plotted_ais = True
+            if len(info["track_coords"]) >= 2:
+                tx = [_lon_to_mx(p[1]) for p in info["track_coords"]]
+                ty = [_lat_to_my(p[0]) for p in info["track_coords"]]
+                ax.plot(tx, ty, color="#E879F9", linewidth=1.7, linestyle="-", alpha=0.92, zorder=10)
+            ax.scatter(
+                [_lon_to_mx(info["cpa_lon"])], [_lat_to_my(info["cpa_lat"])],
+                marker="^", s=75, color="#C026D3", edgecolors="white", linewidths=0.9, zorder=11,
+            )
+        if plotted_ais:
+            handles.append(Line2D([0], [0], color="#E879F9", marker="^", markerfacecolor="#C026D3", markeredgecolor="white", lw=1.6, markersize=7, label="Trilhas AIS Suspeitas (CPA)"))
+
     eo = reg_result.get("estimated_origin")
     if eo:
-        ax.scatter([_lon_to_mx(eo["lon"])], [_lat_to_my(eo["lat"])], marker="o", s=95, color="#16A34A", edgecolors="white", linewidths=1.5, zorder=11)
+        ax.scatter([_lon_to_mx(eo["lon"])], [_lat_to_my(eo["lat"])], marker="o", s=95, color="#16A34A", edgecolors="white", linewidths=1.5, zorder=12)
         handles.append(Line2D([0], [0], marker="o", color="w", label=f"Origem Estimada ({eo['dt_label']})", markerfacecolor="#16A34A", markeredgecolor="white", markersize=7))
 
     _plot_observations_mpl(ax, obs_rows, is_inset=False)
@@ -906,7 +1048,7 @@ def render_situational_map_png(
     if handles:
         leg = ax.legend(
             handles=handles, title="Legenda", title_fontsize=8.2, loc="upper left",
-            frameon=True, facecolor="white", edgecolor="#334155", framealpha=0.92, fontsize=7.3,
+            frameon=True, facecolor="white", edgecolor="#334155", framealpha=0.92, fontsize=7.2,
         )
         leg.set_zorder(15)
 
@@ -929,16 +1071,20 @@ def build_situational_pdf_bytes(
     basemap: str = "Satélite (Esri)",
     land_geojson: Optional[Dict[str, Any]] = None,
     observations_df: Optional[pd.DataFrame] = None,
+    ais_match: Optional[Dict[str, Any]] = None,
+    top_ais: int = 5,
 ) -> bytes:
-    """Monta Mapa Situacional executivo em PDF (A4 Paisagem) pronto para envio aos Nupaems."""
+    """Monta Mapa Situacional executivo em PDF (A4 Paisagem) incluindo fonte de correntes e top suspeitos AIS."""
     png_bytes, scale_str = render_situational_map_png(
         reg_result, title=title, basemap=basemap,
-        land_geojson=land_geojson, observations_df=observations_df, dpi=180,
+        land_geojson=land_geojson, observations_df=observations_df,
+        ais_match=ais_match, top_ais=top_ais, dpi=180,
     )
     pdf, font_family, is_utf8 = _init_pdf()
     t = lambda s: _txt(s, is_utf8)
     pdf.add_page()
 
+    ginfo = reg_result["grid_info"]
     pdf.set_fill_color(15, 23, 42)
     pdf.rect(0, 0, 297, 18, style="F")
     pdf.set_text_color(255, 255, 255)
@@ -946,10 +1092,10 @@ def build_situational_pdf_bytes(
     pdf.set_xy(10, 3.0)
     pdf.cell(205, 6, t(title[:76]))
 
-    pdf.set_font(font_family, "", 8.2)
+    pdf.set_font(font_family, "", 8.0)
     pdf.set_text_color(203, 213, 225)
     pdf.set_xy(10, 9.8)
-    pdf.cell(205, 5, t(f"SimDeriva — Triagem Regional em Grade 2D (Open-Meteo)  |  Modo: {reg_result['mode']}"))
+    pdf.cell(205, 5, t(f"SimDeriva — Triagem Regional 2D  |  Correntes: {ginfo.get('curr_source', 'Open-Meteo')}"))
 
     pdf.set_fill_color(2, 132, 199)
     pdf.rect(218, 2.8, 69, 12.4, style="F")
@@ -968,8 +1114,8 @@ def build_situational_pdf_bytes(
 
     cards_y = 159.0
     eo = reg_result.get("estimated_origin")
-    ginfo = reg_result["grid_info"]
     n_beached = len(reg_result["forward"]["beached_records"]) if reg_result.get("forward") else 0
+    n_ais = ais_match.get("n_suspects", 0) if ais_match else 0
 
     cards = [
         (
@@ -980,17 +1126,17 @@ def build_situational_pdf_bytes(
         (
             "LINHA DE COSTA EM ALERTA",
             f"{reg_result['alert_coast_km']:.1f} km",
-            "Trechos sob risco de chegada de óleo",
+            f"Toques projetados: {n_beached} partículas",
         ),
         (
-            "TOQUES PROJETADOS (MODELO)",
-            f"{n_beached} ocorrências",
-            "Partículas interceptadas na linha de costa",
+            "FONTE DE CORRENTES",
+            str(ginfo.get("curr_source", "Open-Meteo"))[:28],
+            f"Grade vento: {ginfo['n_nodes']} nós | {ginfo['n_hours']}h",
         ),
         (
-            "GRADE 2D METEOCEANOGRÁFICA",
-            f"{ginfo['n_nodes']} nós ({ginfo['n_hours']}h)",
-            "Vento + Correntes Open-Meteo" if ginfo["has_currents"] else "Somente Vento (sem corrente)",
+            "CRUZAMENTO AIS (OFFLINE)",
+            f"{n_ais} embarcação(ões)" if ais_match else "Não executado",
+            "Navios dentro do raio espaço-temporal" if ais_match else "Carregue CSV/GeoJSON na aba AIS",
         ),
     ]
     gap = 3.0
@@ -1005,7 +1151,7 @@ def build_situational_pdf_bytes(
         pdf.set_xy(cx + 2.5, cards_y + 2.0)
         pdf.cell(card_w - 5, 3.5, t(lbl))
         pdf.set_text_color(15, 23, 42)
-        pdf.set_font(font_family, "B", 9.5)
+        pdf.set_font(font_family, "B", 9.0)
         pdf.set_xy(cx + 2.5, cards_y + 6.2)
         pdf.cell(card_w - 5, 5.0, t(val))
         pdf.set_text_color(71, 85, 105)
@@ -1019,15 +1165,24 @@ def build_situational_pdf_bytes(
     pdf.set_font(font_family, "B", 7.4)
     pdf.set_text_color(146, 64, 14)
     pdf.set_xy(12.5, 181.8)
-    pdf.cell(272, 4.0, t("NOTA OPERACIONAL — TRIAGEM RÁPIDA PARA OS NUPAEMS:"))
+    if ais_match and ais_match.get("summary_df") is not None and not ais_match["summary_df"].empty:
+        pdf.cell(272, 4.0, t("EMBARCAÇÕES PRIORITÁRIAS NO CRUZAMENTO AIS OFFLINE:"))
+        top_items = []
+        for _, r in ais_match["summary_df"].head(4).iterrows():
+            top_items.append(
+                f"{r['Embarcação']} (MMSI {r['MMSI']}) — {r['Dist. Mín. Nuvem (km)']:.1f} km em {r['Encontro (UTC)']} UTC"
+            )
+        note = "  •  ".join(top_items)
+    else:
+        pdf.cell(272, 4.0, t("NOTA OPERACIONAL — TRIAGEM RÁPIDA PARA OS NUPAEMS:"))
+        note = (
+            "Modelagem lagrangiana 2D expedita para apoio imediato ao planejamento de campo, sobrevoos e alerta preventivo de praias. "
+            "Para cruzamento oficial de tráfego marítimo (AIS/SISTRAM/LRIT), encaminhe o Envelope de Origem Estimada (GeoJSON) "
+            "à Autoridade Marítima (CISMAR/Capitania) e ao CENSIPAM."
+        )
     pdf.set_font(font_family, "", 7.1)
     pdf.set_text_color(30, 41, 59)
     pdf.set_xy(12.5, 186.2)
-    note = (
-        "Modelagem lagrangiana 2D expedita sobre grade espaço-temporal Open-Meteo para apoio imediato ao planejamento "
-        "de campo, sobrevoos e alerta preventivo de praias. Para cruzamento oficial de tráfego marítimo (AIS/SISTRAM/LRIT), "
-        "encaminhe o Envelope de Origem Estimada (GeoJSON) à Autoridade Marítima (CISMAR/Capitania) e ao CENSIPAM."
-    )
-    pdf.multi_cell(272, 3.8, t(note))
+    pdf.multi_cell(272, 3.8, t(note[:420]))
 
     return bytes(pdf.output())
