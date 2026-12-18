@@ -1,7 +1,7 @@
+import io
 import json
 from datetime import date, datetime, time, timedelta
-from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import folium
 import pandas as pd
@@ -18,6 +18,8 @@ from core.exporters import (
 from core.metocean import default_profile_df, fetch_open_meteo_profile
 from core.oils import OIL_LIBRARY
 from core.pdf_report import (
+    OBS_SAR,
+    OBS_TOUCH,
     ReportOptions,
     build_complete_booklet_pdf_bytes,
     build_injects_zip_bytes,
@@ -27,6 +29,7 @@ from core.pdf_report import (
     format_hour_label,
 )
 from core.physics import SimulationConfig, run_simulation
+from core.plans import get_plan_by_id, list_available_plans, load_plan_layers
 
 st.set_page_config(
     page_title="SimDeriva — Simulador de Deriva de Óleo",
@@ -34,14 +37,53 @@ st.set_page_config(
     layout="wide",
 )
 
+OBS_COLUMNS = ["tipo", "local", "lat", "lon", "data_hora", "observacao"]
 
-def _init_state():
+DIAMOND_SVG = (
+    '<svg width="18" height="18" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">'
+    '<polygon points="10,1 19,10 10,19 1,10" fill="#DC2626" stroke="#111827" stroke-width="1.6"/>'
+    "</svg>"
+)
+STAR_SVG = (
+    '<svg width="20" height="20" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+    '<polygon points="12,1.5 15.1,8.2 22.4,9.1 17,14.1 18.4,21.4 12,17.8 5.6,21.4 7,14.1 1.6,9.1 8.9,8.2" '
+    'fill="#EF4444" stroke="#111827" stroke-width="1.4"/>'
+    "</svg>"
+)
+
+
+def _empty_obs_df() -> pd.DataFrame:
+    return pd.DataFrame(columns=OBS_COLUMNS)
+
+
+def _normalize_obs_df(df: pd.DataFrame) -> pd.DataFrame:
+    out = pd.DataFrame(columns=OBS_COLUMNS)
+    if df is None or df.empty:
+        return out
+    for col in OBS_COLUMNS:
+        if col in df.columns:
+            out[col] = df[col]
+        else:
+            out[col] = OBS_TOUCH if col == "tipo" else ""
+    out["lat"] = pd.to_numeric(out["lat"], errors="coerce")
+    out["lon"] = pd.to_numeric(out["lon"], errors="coerce")
+    out["tipo"] = out["tipo"].fillna(OBS_TOUCH).astype(str)
+    for col in ("local", "data_hora", "observacao"):
+        out[col] = out[col].fillna("").astype(str)
+    return out.reset_index(drop=True)
+
+
+def _init_state(plans: List[Dict[str, Any]]):
     base_df = default_profile_df()
+    first_plan = plans[0]
     defaults = {
-        # Defaults neutros (sem dados específicos de exercícios sigilosos)
-        "lat": -23.81500,
-        "lon": -45.39000,
+        "plan_id": first_plan["id"],
+        "prev_plan_id": first_plan["id"],
+        "map_zoom": first_plan["default_zoom"],
+        "lat": float(first_plan["center_lat"]),
+        "lon": float(first_plan["center_lon"]),
         "last_click_key": None,
+        "map_click_mode": "Definir Origem",
         "scenario_name": "Novo Cenário",
         "use_t0": False,
         "t0_date": date.today(),
@@ -61,6 +103,9 @@ def _init_state():
         "profile_base_df": base_df.copy(),
         "profile_df": base_df.copy(),
         "profile_editor_ver": 0,
+        "obs_base_df": _empty_obs_df(),
+        "obs_df": _empty_obs_df(),
+        "obs_editor_ver": 0,
         "sim_result": None,
         "selected_hour": 0,
         "metocean_msg": "",
@@ -78,18 +123,74 @@ def _get_t0_datetime() -> Optional[datetime]:
 
 
 def _set_profile_base(df: pd.DataFrame):
-    """Atualiza a tabela-base e força remonte limpo do st.data_editor."""
+    """Atualiza a tabela-base de forçantes e força remonte limpo do st.data_editor."""
     clean = df.copy().reset_index(drop=True)
     st.session_state.profile_base_df = clean
     st.session_state.profile_df = clean.copy()
     st.session_state.profile_editor_ver += 1
 
 
-def _load_optional_local_geojson(filename: str) -> Optional[Dict[str, Any]]:
-    path = Path("data") / filename
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return None
+def _set_obs_base(df: pd.DataFrame):
+    """Atualiza a tabela-base de observações situacionais com remonte limpo."""
+    clean = _normalize_obs_df(df)
+    st.session_state.obs_base_df = clean
+    st.session_state.obs_df = clean.copy()
+    st.session_state.obs_editor_ver += 1
+
+
+def _parse_uploaded_observations(file_name: str, raw_bytes: bytes) -> pd.DataFrame:
+    """Importa pontos situacionais de CSV ou GeoJSON (Point/MultiPoint)."""
+    lower = file_name.lower()
+    if lower.endswith(".csv"):
+        df_raw = pd.read_csv(io.BytesIO(raw_bytes))
+        rename_map = {}
+        for c in df_raw.columns:
+            cl = c.strip().lower()
+            if cl in ("latitude", "lat", "y"):
+                rename_map[c] = "lat"
+            elif cl in ("longitude", "lon", "lng", "long", "x"):
+                rename_map[c] = "lon"
+            elif cl in ("nome", "name", "local", "praia", "localidade"):
+                rename_map[c] = "local"
+            elif cl in ("tipo", "type", "categoria", "classe"):
+                rename_map[c] = "tipo"
+            elif cl in ("data_hora", "data", "timestamp", "datetime", "hora"):
+                rename_map[c] = "data_hora"
+            elif cl in ("observacao", "obs", "descricao", "nota"):
+                rename_map[c] = "observacao"
+        df_raw = df_raw.rename(columns=rename_map)
+        return _normalize_obs_df(df_raw)
+
+    gj = json.loads(raw_bytes.decode("utf-8"))
+    feats = gj.get("features", []) if gj.get("type") == "FeatureCollection" else [gj]
+    rows: List[Dict[str, Any]] = []
+    for idx, feat in enumerate(feats, start=1):
+        geom = feat.get("geometry") or {}
+        props = feat.get("properties") or {}
+        gtype = geom.get("type")
+        coords_list = []
+        if gtype == "Point":
+            coords_list = [geom.get("coordinates", [])]
+        elif gtype == "MultiPoint":
+            coords_list = geom.get("coordinates", [])
+        raw_tipo = str(props.get("tipo") or props.get("type") or "").strip()
+        tipo = OBS_SAR if ("sentinel" in raw_tipo.lower() or "sar" in raw_tipo.lower()) else OBS_TOUCH
+        local = str(props.get("local") or props.get("nome") or props.get("name") or f"Ponto {idx}")
+        dt_str = str(props.get("data_hora") or props.get("data") or props.get("timestamp") or "")
+        obs_str = str(props.get("observacao") or props.get("descricao") or "")
+        for c in coords_list:
+            if len(c) >= 2:
+                rows.append(
+                    {
+                        "tipo": tipo,
+                        "local": local,
+                        "lat": round(float(c[1]), 6),
+                        "lon": round(float(c[0]), 6),
+                        "data_hora": dt_str,
+                        "observacao": obs_str,
+                    }
+                )
+    return _normalize_obs_df(pd.DataFrame(rows))
 
 
 PAPOSS_LABELS = {
@@ -116,7 +217,21 @@ def _classify_paposs_feature(camada_origem: str):
     return (camada_origem, "poligonal")
 
 
-def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
+def _add_poligonal_layers(m: folium.Map, poligonal_geojson: Dict[str, Any], plan: Dict[str, Any]):
+    if plan.get("poligonal_style") != "paposs_anexos":
+        folium.GeoJson(
+            poligonal_geojson,
+            name=f"{plan['short_name']} — Poligonal do Plano",
+            style_function=lambda _: {
+                "color": "#DC2626",
+                "weight": 2.5,
+                "dashArray": "8, 4",
+                "fillColor": "#DC2626",
+                "fillOpacity": 0.05,
+            },
+        ).add_to(m)
+        return
+
     groups = {
         "poligonal": folium.FeatureGroup(name="PAPOSS — Poligonal Marítima", show=True),
         "bacia": folium.FeatureGroup(name="PAPOSS — Bacia de Evolução", show=True),
@@ -132,7 +247,7 @@ def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
         "terra": {"color": "#15803D", "weight": 1.8, "fillColor": "#22C55E", "fillOpacity": 0.20},
     }
 
-    for feat in paposs_geojson.get("features", []):
+    for feat in poligonal_geojson.get("features", []):
         props = feat.get("properties") or {}
         geom = feat.get("geometry")
         if not geom:
@@ -146,25 +261,15 @@ def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
         if gtype == "Point":
             lon, lat = geom["coordinates"][:2]
             folium.CircleMarker(
-                location=[lat, lon],
-                radius=6,
-                color=st_cfg["color"],
-                fill=True,
-                fill_color=st_cfg["fillColor"],
-                fill_opacity=0.85,
-                tooltip=rotulo,
+                location=[lat, lon], radius=6, color=st_cfg["color"],
+                fill=True, fill_color=st_cfg["fillColor"], fill_opacity=0.85, tooltip=rotulo,
             ).add_to(groups[cat])
         elif gtype == "MultiPoint":
             for coord in geom.get("coordinates", []):
                 lon, lat = coord[:2]
                 folium.CircleMarker(
-                    location=[lat, lon],
-                    radius=6,
-                    color=st_cfg["color"],
-                    fill=True,
-                    fill_color=st_cfg["fillColor"],
-                    fill_opacity=0.85,
-                    tooltip=rotulo,
+                    location=[lat, lon], radius=6, color=st_cfg["color"],
+                    fill=True, fill_color=st_cfg["fillColor"], fill_opacity=0.85, tooltip=rotulo,
                 ).add_to(groups[cat])
         else:
             folium.GeoJson(
@@ -177,10 +282,52 @@ def _add_paposs_layers(m: folium.Map, paposs_geojson: Dict[str, Any]):
         fg.add_to(m)
 
 
+def _add_observation_layers(m: folium.Map, obs_df: pd.DataFrame):
+    if obs_df is None or obs_df.empty:
+        return
+    valid = obs_df.dropna(subset=["lat", "lon"])
+    if valid.empty:
+        return
+
+    fg_touch = folium.FeatureGroup(name="Toques Confirmados (IBAMA)", show=True)
+    fg_sar = folium.FeatureGroup(name="Feições Suspeitas (Sentinel-1)", show=True)
+    n_touch, n_sar = 0, 0
+
+    for _, row in valid.iterrows():
+        lat, lon = float(row["lat"]), float(row["lon"])
+        tipo = str(row.get("tipo") or OBS_TOUCH)
+        local = str(row.get("local") or "Ponto observado")
+        dt_str = str(row.get("data_hora") or "")
+        obs_str = str(row.get("observacao") or "")
+        tip = f"{tipo} | {local}" + (f" ({dt_str})" if dt_str else "") + (f" — {obs_str}" if obs_str else "")
+
+        if "Sentinel" in tipo or "SAR" in tipo:
+            folium.Marker(
+                location=[lat, lon],
+                tooltip=tip,
+                icon=folium.DivIcon(html=STAR_SVG, icon_size=(20, 20), icon_anchor=(10, 10)),
+            ).add_to(fg_sar)
+            n_sar += 1
+        else:
+            folium.Marker(
+                location=[lat, lon],
+                tooltip=tip,
+                icon=folium.DivIcon(html=DIAMOND_SVG, icon_size=(18, 18), icon_anchor=(9, 9)),
+            ).add_to(fg_touch)
+            n_touch += 1
+
+    if n_touch > 0:
+        fg_touch.add_to(m)
+    if n_sar > 0:
+        fg_sar.add_to(m)
+
+
 def _current_scenario_dict() -> Dict[str, Any]:
     t0_dt = _get_t0_datetime()
+    valid_obs = st.session_state.obs_df.dropna(subset=["lat", "lon"])
     return {
         "scenario_name": st.session_state.scenario_name,
+        "plan_id": st.session_state.plan_id,
         "use_t0": bool(st.session_state.use_t0),
         "t0_iso": t0_dt.isoformat() if t0_dt else None,
         "is_exercise": bool(st.session_state.is_exercise),
@@ -198,10 +345,11 @@ def _current_scenario_dict() -> Dict[str, Any]:
         "deflection_deg": float(st.session_state.deflection_deg),
         "diffusivity": float(st.session_state.diffusivity),
         "profile": st.session_state.profile_df.to_dict(orient="records"),
+        "observations": valid_obs.to_dict(orient="records"),
     }
 
 
-def _apply_scenario_dict(data: Dict[str, Any]):
+def _apply_scenario_dict(data: Dict[str, Any], available_plan_ids: List[str]):
     scalar_keys = [
         "scenario_name",
         "use_t0",
@@ -224,6 +372,10 @@ def _apply_scenario_dict(data: Dict[str, Any]):
         if k in data:
             st.session_state[k] = data[k]
 
+    if data.get("plan_id") in available_plan_ids:
+        st.session_state.plan_id = data["plan_id"]
+        st.session_state.prev_plan_id = data["plan_id"]
+
     if data.get("t0_iso"):
         try:
             dt = datetime.fromisoformat(str(data["t0_iso"]))
@@ -235,6 +387,8 @@ def _apply_scenario_dict(data: Dict[str, Any]):
 
     if "profile" in data and isinstance(data["profile"], list):
         _set_profile_base(pd.DataFrame(data["profile"]))
+    if "observations" in data and isinstance(data["observations"], list):
+        _set_obs_base(pd.DataFrame(data["observations"]))
 
     st.session_state.last_click_key = None
     st.session_state.sim_result = None
@@ -270,17 +424,42 @@ def _enrich_etas_df(etas: list, t0_dt: Optional[datetime]) -> pd.DataFrame:
     return df
 
 
-_init_state()
+plans = list_available_plans()
+plan_ids = [p["id"] for p in plans]
+plan_names_map = {p["id"]: p["name"] for p in plans}
+_init_state(plans)
 
 st.title("SimDeriva")
 st.caption(
     "Simulador de deriva de óleo no mar para triagem rápida, apoio à primeira resposta "
-    "e planejamento de simulados (motor lagrangiano 2D determinístico)."
+    "e planejamento de simulados de Planos de Área."
 )
 
 # ======================== SIDEBAR ========================
 with st.sidebar:
-    st.header("1. Cenário e Relógio (T0)")
+    st.header("1. Escopo e Cenário")
+    cur_plan_idx = plan_ids.index(st.session_state.plan_id) if st.session_state.plan_id in plan_ids else 0
+    selected_plan_id = st.selectbox(
+        "Plano de Área / Escopo Geográfico",
+        options=plan_ids,
+        index=cur_plan_idx,
+        format_func=lambda pid: plan_names_map[pid],
+    )
+    active_plan = get_plan_by_id(plans, selected_plan_id)
+
+    if selected_plan_id != st.session_state.prev_plan_id:
+        st.session_state.plan_id = selected_plan_id
+        st.session_state.prev_plan_id = selected_plan_id
+        st.session_state.lat = float(active_plan["center_lat"])
+        st.session_state.lon = float(active_plan["center_lon"])
+        st.session_state.map_zoom = int(active_plan["default_zoom"])
+        st.session_state.sim_result = None
+        st.session_state.export_cache = {}
+        st.rerun()
+
+    if active_plan.get("description"):
+        st.caption(active_plan["description"])
+
     st.session_state.scenario_name = st.text_input("Nome do cenário", value=st.session_state.scenario_name)
 
     st.session_state.use_t0 = st.checkbox(
@@ -302,7 +481,7 @@ with st.sidebar:
         uploaded_scenario = st.file_uploader("Selecionar arquivo .json", type=["json"], key="upl_scen")
         if uploaded_scenario is not None and st.button("Aplicar cenário carregado", use_container_width=True):
             try:
-                _apply_scenario_dict(json.loads(uploaded_scenario.read().decode("utf-8")))
+                _apply_scenario_dict(json.loads(uploaded_scenario.read().decode("utf-8")), plan_ids)
                 st.success("Cenário carregado.")
                 st.rerun()
             except Exception as e:
@@ -356,40 +535,94 @@ with st.sidebar:
         st.session_state.seed = st.number_input("Seed (reprodutibilidade)", min_value=1, value=int(st.session_state.seed), step=1)
 
     st.divider()
-    st.header("4. Camadas Geográficas (Opcional)")
-    land_upload = st.file_uploader("Linha de costa / polígonos de terra (.geojson)", type=["geojson", "json"], key="upl_land")
-    sens_upload = st.file_uploader("Áreas sensíveis / Cartas SAO (.geojson)", type=["geojson", "json"], key="upl_sens")
+    st.header("4. Camadas do Plano (Opcional)")
+    plan_layers = load_plan_layers(active_plan)
+    with st.expander("Sobrescrever camadas manualmente (.geojson)"):
+        land_upload = st.file_uploader("Linha de costa (.geojson)", type=["geojson", "json"], key="upl_land")
+        sens_upload = st.file_uploader("Áreas sensíveis / SAO (.geojson)", type=["geojson", "json"], key="upl_sens")
+        pol_upload = st.file_uploader("Poligonal do Plano (.geojson)", type=["geojson", "json"], key="upl_pol")
 
     land_geojson = (
         json.loads(land_upload.read().decode("utf-8"))
         if land_upload is not None
-        else _load_optional_local_geojson("costa.geojson")
+        else plan_layers["land_geojson"]
     )
     sens_geojson = (
         json.loads(sens_upload.read().decode("utf-8"))
         if sens_upload is not None
-        else _load_optional_local_geojson("areas_sensiveis.geojson")
+        else plan_layers["sens_geojson"]
     )
-    paposs_geojson = _load_optional_local_geojson("poligonal_paposs_oficial.geojson")
+    poligonal_geojson = (
+        json.loads(pol_upload.read().decode("utf-8"))
+        if pol_upload is not None
+        else plan_layers["poligonal_geojson"]
+    )
 
-    if land_geojson:
-        st.caption("Linha de costa ativa: detecção de encalhe habilitada.")
-    else:
-        st.caption("Sem linha de costa carregada: simulação em águas abertas.")
-
-    if paposs_geojson:
-        st.caption("Poligonal oficial do PAPOSS carregada (13 camadas).")
+    status_parts = ["Costa ativa" if land_geojson else "Águas abertas"]
+    if sens_geojson:
+        status_parts.append("Áreas SAO ativas")
+    if poligonal_geojson:
+        status_parts.append(f"Poligonal {active_plan['short_name']} ativa")
+    st.caption(" | ".join(status_parts))
 
     run_clicked = st.button("Executar Simulação", type="primary", use_container_width=True)
 
 t0_dt = _get_t0_datetime()
 
 # ======================== ABAS ========================
-tab_map, tab_profile, tab_charts, tab_export = st.tabs(
-    ["Mapa e Evolução", "Forçantes e Recolhimento", "Balanço de Massa e ETAs", "Exportar / Boletins PDF"]
+tab_map, tab_obs, tab_profile, tab_charts, tab_export = st.tabs(
+    [
+        "Mapa e Evolução",
+        "Observações (Campo / SAR)",
+        "Forçantes e Recolhimento",
+        "Balanço de Massa e ETAs",
+        "Exportar / Boletins PDF",
+    ]
 )
 
-# Avalia tab_profile antes da execução para capturar edições imediatamente
+with tab_obs:
+    st.subheader("Pontos Situacionais — Toques Confirmados e Detecções Sentinel-1 (SAR)")
+    st.caption(
+        "Cadastre ocorrências de campo (losango vermelho) e feições suspeitas em radar Sentinel-1 (estrela vermelha). "
+        "Você também pode marcar pontos diretamente clicando no mapa (escolha a ação acima do mapa) ou importar CSV/GeoJSON."
+    )
+
+    oc1, oc2 = st.columns([2, 1])
+    obs_upload = oc1.file_uploader(
+        "Importar pontos de campo / SAR (.csv ou .geojson)",
+        type=["csv", "geojson", "json"],
+        key="upl_obs",
+    )
+    if obs_upload is not None and oc1.button("Adicionar pontos importados à tabela", use_container_width=True):
+        try:
+            df_imp = _parse_uploaded_observations(obs_upload.name, obs_upload.read())
+            merged = pd.concat([st.session_state.obs_df, df_imp], ignore_index=True)
+            _set_obs_base(merged)
+            st.success(f"{len(df_imp)} ponto(s) importado(s).")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Erro ao importar observações: {e}")
+
+    if oc2.button("Limpar todos os pontos", use_container_width=True):
+        _set_obs_base(_empty_obs_df())
+        st.rerun()
+
+    edited_obs = st.data_editor(
+        st.session_state.obs_base_df,
+        key=f"obs_editor_{st.session_state.obs_editor_ver}",
+        num_rows="dynamic",
+        use_container_width=True,
+        column_config={
+            "tipo": st.column_config.SelectboxColumn("Tipo", options=[OBS_TOUCH, OBS_SAR], required=True),
+            "local": st.column_config.TextColumn("Local / Identificação"),
+            "lat": st.column_config.NumberColumn("Latitude", format="%.5f"),
+            "lon": st.column_config.NumberColumn("Longitude", format="%.5f"),
+            "data_hora": st.column_config.TextColumn("Data/Hora (ex.: 17/12/2026 10h UTC)"),
+            "observacao": st.column_config.TextColumn("Observação"),
+        },
+    )
+    st.session_state.obs_df = _normalize_obs_df(edited_obs)
+
 with tab_profile:
     st.subheader("Perfil Horário de Vento, Corrente e Taxa de Recolhimento")
     st.caption(
@@ -485,9 +718,21 @@ with tab_map:
         m5.metric("Evaporado", f"{snap['vol_evaporado_m3']:.1f} m³")
         m6.metric("Dist. Centróide", f"{snap['dist_km']:.2f} km")
     else:
-        st.info("Clique no mapa para definir o ponto de origem, ajuste os parâmetros e clique em **Executar Simulação**.")
+        st.info("Clique no mapa para definir a origem (ou adicionar observações), ajuste os parâmetros e clique em **Executar Simulação**.")
 
-    m = folium.Map(location=[st.session_state.lat, st.session_state.lon], zoom_start=12, tiles=None)
+    click_options = ["Definir Origem", "Marcar Toque Confirmado (IBAMA)", "Marcar Feição Sentinel-1 (SAR)"]
+    st.session_state.map_click_mode = st.radio(
+        "Ação ao clicar no mapa:",
+        click_options,
+        index=click_options.index(st.session_state.map_click_mode),
+        horizontal=True,
+    )
+
+    m = folium.Map(
+        location=[st.session_state.lat, st.session_state.lon],
+        zoom_start=int(st.session_state.map_zoom),
+        tiles=None,
+    )
     folium.TileLayer("OpenStreetMap", name="Mapa Base (OSM)").add_to(m)
     folium.TileLayer(
         tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
@@ -509,8 +754,10 @@ with tab_map:
             style_function=lambda _: {"color": "#DC2626", "weight": 2.0, "fillColor": "#EF4444", "fillOpacity": 0.25},
         ).add_to(m)
 
-    if paposs_geojson:
-        _add_paposs_layers(m, paposs_geojson)
+    if poligonal_geojson:
+        _add_poligonal_layers(m, poligonal_geojson, active_plan)
+
+    _add_observation_layers(m, st.session_state.obs_df)
 
     folium.Marker(
         [st.session_state.lat, st.session_state.lon],
@@ -552,20 +799,39 @@ with tab_map:
                 color="#B91C1C",
                 fill=True,
                 fill_opacity=0.9,
-                tooltip="Óleo encalhado na costa",
+                tooltip="Óleo encalhado na costa (simulado)",
             ).add_to(m)
 
     folium.LayerControl().add_to(m)
-    map_state = st_folium(m, width=None, height=560, returned_objects=["last_clicked"])
+    map_state = st_folium(m, width=None, height=560, returned_objects=["last_clicked", "zoom"])
+
+    if map_state and map_state.get("zoom"):
+        st.session_state.map_zoom = int(map_state["zoom"])
 
     if map_state and map_state.get("last_clicked"):
         click_lat = round(float(map_state["last_clicked"]["lat"]), 5)
         click_lon = round(float(map_state["last_clicked"]["lng"]), 5)
-        click_key = f"{click_lat},{click_lon}"
+        click_key = f"{st.session_state.map_click_mode}:{click_lat},{click_lon}"
         if click_key != st.session_state.last_click_key:
             st.session_state.last_click_key = click_key
-            st.session_state.lat = click_lat
-            st.session_state.lon = click_lon
+            if st.session_state.map_click_mode == "Definir Origem":
+                st.session_state.lat = click_lat
+                st.session_state.lon = click_lon
+            else:
+                is_sar = "Sentinel-1" in st.session_state.map_click_mode
+                new_row = pd.DataFrame(
+                    [
+                        {
+                            "tipo": OBS_SAR if is_sar else OBS_TOUCH,
+                            "local": f"{'Feição SAR' if is_sar else 'Toque'} #{len(st.session_state.obs_df) + 1}",
+                            "lat": click_lat,
+                            "lon": click_lon,
+                            "data_hora": t0_dt.strftime("%d/%m/%Y %H:%M") if t0_dt else "",
+                            "observacao": "",
+                        }
+                    ]
+                )
+                _set_obs_base(pd.concat([st.session_state.obs_df, new_row], ignore_index=True))
             st.rerun()
 
 # ======================== GRÁFICOS E ETAs ========================
@@ -661,7 +927,7 @@ with tab_export:
         st.subheader("2. Boletins PDF e Imagens de Storyboard")
         st.caption(
             "Os boletins individuais (1 página por marco) exibem apenas as áreas atingidas até aquele horário, "
-            "sem revelar a evolução futura aos jogadores."
+            "além dos pontos situacionais cadastrados (Toques Confirmados e Feições Sentinel-1)."
         )
 
         rc1, rc2 = st.columns(2)
@@ -669,11 +935,6 @@ with tab_export:
             "Modo de enquadramento do mapa",
             ["Visão Geral Fixa", "Zoom Tático", "Mapa Duplo"],
             index=0,
-            help=(
-                "Visão Geral Fixa: escala constante em todas as horas (ideal para storyboard). "
-                "Zoom Tático: foca na área ativa/encalhe daquela hora (~1:15.000–1:30.000). "
-                "Mapa Duplo: Zoom Tático principal + encarte de Visão Geral."
-            ),
         )
         basemap_choice = rc2.selectbox(
             "Mapa base das imagens",
@@ -704,6 +965,8 @@ with tab_export:
             framing_mode=framing_mode,
             basemap=basemap_choice,
             dpi=180,
+            plan_label=f"Poligonal {active_plan['short_name']}",
+            poligonal_style=active_plan.get("poligonal_style", "generic"),
         )
 
         cur_h = int(st.session_state.selected_hour)
@@ -715,7 +978,8 @@ with tab_export:
                     f"Boletim_{format_file_stamp(t0_dt, cur_h)}.pdf",
                     build_single_hour_pdf_bytes(
                         result, cur_h, st.session_state.lat, st.session_state.lon,
-                        oil_spec.color_hex, opts, land_geojson, sens_geojson, paposs_geojson,
+                        oil_spec.color_hex, opts, land_geojson, sens_geojson, poligonal_geojson,
+                        observations_df=st.session_state.obs_df,
                     ),
                 )
 
@@ -725,7 +989,8 @@ with tab_export:
                     "simderiva_kit_injects_pdfs.zip",
                     build_injects_zip_bytes(
                         result, selected_hours, st.session_state.lat, st.session_state.lon,
-                        oil_spec.color_hex, opts, land_geojson, sens_geojson, paposs_geojson,
+                        oil_spec.color_hex, opts, land_geojson, sens_geojson, poligonal_geojson,
+                        observations_df=st.session_state.obs_df,
                     ),
                 )
 
@@ -735,7 +1000,8 @@ with tab_export:
                     "simderiva_caderno_completo.pdf",
                     build_complete_booklet_pdf_bytes(
                         result, selected_hours, st.session_state.lat, st.session_state.lon,
-                        oil_spec.color_hex, opts, land_geojson, sens_geojson, paposs_geojson,
+                        oil_spec.color_hex, opts, land_geojson, sens_geojson, poligonal_geojson,
+                        observations_df=st.session_state.obs_df,
                     ),
                 )
 
@@ -745,7 +1011,8 @@ with tab_export:
                     "simderiva_storyboard_pngs.zip",
                     build_storyboard_png_zip_bytes(
                         result, selected_hours, st.session_state.lat, st.session_state.lon,
-                        oil_spec.color_hex, opts, land_geojson, sens_geojson, paposs_geojson,
+                        oil_spec.color_hex, opts, land_geojson, sens_geojson, poligonal_geojson,
+                        observations_df=st.session_state.obs_df,
                     ),
                 )
 
