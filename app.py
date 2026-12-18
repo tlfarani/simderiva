@@ -380,4 +380,923 @@ def _render_observations_tab():
     )
     if obs_upload is not None and oc1.button("Adicionar pontos importados à tabela", use_container_width=True):
         try:
-            
+            df_imp = _parse_uploaded_observations(obs_upload.name, obs_upload.read())
+            merged = pd.concat([st.session_state.obs_df, df_imp], ignore_index=True)
+            _set_obs_base(merged)
+            st.success(f"{len(df_imp)} ponto(s) importado(s).")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Erro ao importar observações: {e}")
+
+    if oc2.button("Limpar todos os pontos", use_container_width=True):
+        _set_obs_base(_empty_obs_df())
+        st.rerun()
+
+    edited_obs = st.data_editor(
+        st.session_state.obs_base_df,
+        key=f"obs_editor_{st.session_state.obs_editor_ver}",
+        num_rows="dynamic",
+        use_container_width=True,
+        column_config={
+            "tipo": st.column_config.SelectboxColumn("Tipo", options=[OBS_TOUCH, OBS_SAR], required=True),
+            "local": st.column_config.TextColumn("Local / Identificação"),
+            "lat": st.column_config.NumberColumn("Latitude", format="%.5f"),
+            "lon": st.column_config.NumberColumn("Longitude", format="%.5f"),
+            "data_hora": st.column_config.TextColumn("Data/Hora (ex.: 17/12/2026 15h UTC)"),
+            "observacao": st.column_config.TextColumn("Observação"),
+        },
+    )
+    st.session_state.obs_df = _normalize_obs_df(edited_obs)
+
+
+def _current_scenario_dict() -> Dict[str, Any]:
+    t0_dt = _get_t0_datetime()
+    valid_obs = st.session_state.obs_df.dropna(subset=["lat", "lon"])
+    return {
+        "scenario_name": st.session_state.scenario_name,
+        "plan_id": st.session_state.plan_id,
+        "use_t0": bool(st.session_state.use_t0),
+        "t0_iso": t0_dt.isoformat() if t0_dt else None,
+        "is_exercise": bool(st.session_state.is_exercise),
+        "lat": float(st.session_state.lat),
+        "lon": float(st.session_state.lon),
+        "oil_name": st.session_state.oil_name,
+        "discharge_mode": st.session_state.discharge_mode,
+        "volume_m3": float(st.session_state.volume_m3),
+        "leak_rate_m3_h": float(st.session_state.leak_rate_m3_h),
+        "discharge_duration_h": float(st.session_state.discharge_duration_h),
+        "sim_hours": int(st.session_state.sim_hours),
+        "n_particles": int(st.session_state.n_particles),
+        "seed": int(st.session_state.seed),
+        "wind_factor_pct": float(st.session_state.wind_factor_pct),
+        "deflection_deg": float(st.session_state.deflection_deg),
+        "diffusivity": float(st.session_state.diffusivity),
+        "profile": st.session_state.profile_df.to_dict(orient="records"),
+        "observations": valid_obs.to_dict(orient="records"),
+    }
+
+
+def _apply_scenario_dict(data: Dict[str, Any], available_plan_ids: List[str]):
+    scalar_keys = [
+        "scenario_name",
+        "use_t0",
+        "is_exercise",
+        "lat",
+        "lon",
+        "oil_name",
+        "discharge_mode",
+        "volume_m3",
+        "leak_rate_m3_h",
+        "discharge_duration_h",
+        "sim_hours",
+        "n_particles",
+        "seed",
+        "wind_factor_pct",
+        "deflection_deg",
+        "diffusivity",
+    ]
+    for k in scalar_keys:
+        if k in data:
+            st.session_state[k] = data[k]
+
+    if data.get("plan_id") in available_plan_ids:
+        st.session_state.plan_id = data["plan_id"]
+        st.session_state.prev_plan_id = data["plan_id"]
+
+    if data.get("t0_iso"):
+        try:
+            dt = datetime.fromisoformat(str(data["t0_iso"]))
+            st.session_state.use_t0 = True
+            st.session_state.t0_date = dt.date()
+            st.session_state.t0_time = dt.time().replace(second=0, microsecond=0)
+        except ValueError:
+            pass
+
+    if "profile" in data and isinstance(data["profile"], list):
+        _set_profile_base(pd.DataFrame(data["profile"]))
+    if "observations" in data and isinstance(data["observations"], list):
+        _set_obs_base(pd.DataFrame(data["observations"]))
+
+    st.session_state.last_click_key = None
+    st.session_state.sim_result = None
+    st.session_state.export_cache = {}
+
+
+def _enrich_summary_df(summary_df: pd.DataFrame, t0_dt: Optional[datetime]) -> pd.DataFrame:
+    df = summary_df.copy()
+    if t0_dt is not None:
+        df.insert(
+            1,
+            "Data/Hora Real",
+            df["Hora (T+h)"].apply(lambda h: (t0_dt + timedelta(hours=int(h))).strftime("%d/%m/%Y %H:%M")),
+        )
+    return df
+
+
+def _enrich_etas_df(etas: list, t0_dt: Optional[datetime]) -> pd.DataFrame:
+    df = pd.DataFrame(etas)
+    if df.empty or t0_dt is None:
+        return df
+
+    def _fmt_eta(v):
+        if v is None or (isinstance(v, str) and "Não" in v):
+            return "Não atingida"
+        try:
+            dt = t0_dt + timedelta(hours=float(str(v).replace(",", ".")))
+            return dt.strftime("%d/%m/%Y %H:%M")
+        except ValueError:
+            return "-"
+
+    df["Data/Hora Prevista"] = df["ETA (T+h)"].apply(_fmt_eta)
+    return df
+
+
+# =============================================================================
+# INICIALIZAÇÃO
+# =============================================================================
+plans = list_available_plans()
+plan_ids = [p["id"] for p in plans]
+plan_names_map = {p["id"]: p["name"] for p in plans}
+_init_state(plans)
+
+st.title("SimDeriva")
+st.caption(
+    "Simulador de deriva de óleo no mar para Planos de Área, triagem de manchas órfãs "
+    "(regressão de origem e projeção multi-dias) e apoio à primeira resposta."
+)
+
+# ======================== SIDEBAR COMUM ========================
+with st.sidebar:
+    st.header("Modo de Operação")
+    op_mode = st.radio(
+        "Selecione o fluxo:",
+        [MODE_PORT, MODE_REGIONAL],
+        index=0 if st.session_state.op_mode == MODE_PORT else 1,
+        label_visibility="collapsed",
+    )
+    if op_mode != st.session_state.prev_op_mode:
+        st.session_state.op_mode = op_mode
+        st.session_state.prev_op_mode = op_mode
+        if op_mode == MODE_REGIONAL and NATIONAL_PLAN_ID in plan_ids:
+            nat = get_plan_by_id(plans, NATIONAL_PLAN_ID)
+            st.session_state.plan_id = NATIONAL_PLAN_ID
+            st.session_state.prev_plan_id = NATIONAL_PLAN_ID
+            st.session_state.map_zoom = int(nat["default_zoom"])
+            if st.session_state.obs_df.dropna(subset=["lat", "lon"]).empty:
+                st.session_state.lat = float(nat["center_lat"])
+                st.session_state.lon = float(nat["center_lon"])
+        st.rerun()
+
+    st.divider()
+    st.header("1. Escopo Geográfico")
+    cur_plan_idx = plan_ids.index(st.session_state.plan_id) if st.session_state.plan_id in plan_ids else 0
+    selected_plan_id = st.selectbox(
+        "Plano de Área / Costa",
+        options=plan_ids,
+        index=cur_plan_idx,
+        format_func=lambda pid: plan_names_map[pid],
+    )
+    active_plan = get_plan_by_id(plans, selected_plan_id)
+
+    if selected_plan_id != st.session_state.prev_plan_id:
+        st.session_state.plan_id = selected_plan_id
+        st.session_state.prev_plan_id = selected_plan_id
+        st.session_state.lat = float(active_plan["center_lat"])
+        st.session_state.lon = float(active_plan["center_lon"])
+        st.session_state.map_zoom = int(active_plan["default_zoom"])
+        st.session_state.sim_result = None
+        st.session_state.export_cache = {}
+        st.rerun()
+
+    if active_plan.get("description"):
+        st.caption(active_plan["description"])
+
+    plan_layers = load_plan_layers(active_plan)
+
+# =============================================================================
+# RAMO A: PLANO DE ÁREA (ESCALA PORTUÁRIA / SIMULADO)
+# =============================================================================
+if st.session_state.op_mode == MODE_PORT:
+    with st.sidebar:
+        st.session_state.scenario_name = st.text_input("Nome do cenário", value=st.session_state.scenario_name)
+
+        st.session_state.use_t0 = st.checkbox(
+            "Definir data e hora reais de T0",
+            value=bool(st.session_state.use_t0),
+            help="Converte T+h para data e hora reais em mapas, tabelas, boletins PDF e storyboard.",
+        )
+        if st.session_state.use_t0:
+            tc1, tc2 = st.columns(2)
+            st.session_state.t0_date = tc1.date_input("Data T0", value=st.session_state.t0_date, format="DD/MM/YYYY")
+            st.session_state.t0_time = tc2.time_input("Hora T0", value=st.session_state.t0_time, step=900)
+
+        st.session_state.is_exercise = st.checkbox(
+            "Marcar como Exercício Simulado (tarja no PDF/PNG)",
+            value=bool(st.session_state.is_exercise),
+        )
+
+        with st.expander("Carregar cenário salvo (.json)"):
+            uploaded_scenario = st.file_uploader("Selecionar arquivo .json", type=["json"], key="upl_scen")
+            if uploaded_scenario is not None and st.button("Aplicar cenário carregado", use_container_width=True):
+                try:
+                    _apply_scenario_dict(json.loads(uploaded_scenario.read().decode("utf-8")), plan_ids)
+                    st.success("Cenário carregado.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Erro ao ler cenário: {e}")
+
+        st.divider()
+        st.header("2. Ponto do Vazamento")
+        c1, c2 = st.columns(2)
+        st.session_state.lat = c1.number_input("Latitude", value=float(st.session_state.lat), format="%.5f", step=0.005)
+        st.session_state.lon = c2.number_input("Longitude", value=float(st.session_state.lon), format="%.5f", step=0.005)
+
+        st.divider()
+        st.header("3. Produto e Vazamento")
+        oil_names = list(OIL_LIBRARY.keys())
+        oil_idx = oil_names.index(st.session_state.oil_name) if st.session_state.oil_name in oil_names else 0
+        st.session_state.oil_name = st.selectbox("Tipo de óleo", oil_names, index=oil_idx)
+        oil_spec = OIL_LIBRARY[st.session_state.oil_name]
+        st.caption(oil_spec.description)
+
+        st.session_state.discharge_mode = st.radio(
+            "Regime de descarga",
+            ["Contínuo", "Instantâneo (Único)"],
+            index=0 if st.session_state.discharge_mode == "Contínuo" else 1,
+            horizontal=True,
+        )
+
+        if st.session_state.discharge_mode == "Contínuo":
+            st.session_state.leak_rate_m3_h = st.number_input(
+                "Taxa de vazamento (m³/h)", min_value=0.1, value=float(st.session_state.leak_rate_m3_h), step=5.0
+            )
+            st.session_state.discharge_duration_h = st.number_input(
+                "Duração do vazamento (horas)", min_value=0.5, value=float(st.session_state.discharge_duration_h), step=1.0
+            )
+        else:
+            st.session_state.volume_m3 = st.number_input(
+                "Volume total derramado (m³)", min_value=0.5, value=float(st.session_state.volume_m3), step=10.0
+            )
+
+        st.session_state.sim_hours = st.slider(
+            "Horizonte da simulação (horas)", min_value=2, max_value=72, value=int(st.session_state.sim_hours)
+        )
+
+        with st.expander("Parâmetros físicos avançados"):
+            st.session_state.n_particles = st.slider("Nº de partículas", 200, 2000, int(st.session_state.n_particles), 100)
+            st.session_state.wind_factor_pct = st.slider("Arraste pelo vento (%)", 1.0, 5.0, float(st.session_state.wind_factor_pct), 0.1)
+            st.session_state.deflection_deg = st.slider("Deflexão Coriolis/Ekman (°)", 0.0, 25.0, float(st.session_state.deflection_deg), 1.0)
+            st.session_state.diffusivity = st.slider("Difusividade turbulenta (m²/s)", 1.0, 25.0, float(st.session_state.diffusivity), 1.0)
+            st.session_state.seed = st.number_input("Seed (reprodutibilidade)", min_value=1, value=int(st.session_state.seed), step=1)
+
+        st.divider()
+        st.header("4. Camadas do Plano (Opcional)")
+        with st.expander("Sobrescrever camadas manualmente (.geojson)"):
+            land_upload = st.file_uploader("Linha de costa (.geojson)", type=["geojson", "json"], key="upl_land")
+            sens_upload = st.file_uploader("Áreas sensíveis / SAO (.geojson)", type=["geojson", "json"], key="upl_sens")
+            pol_upload = st.file_uploader("Poligonal do Plano (.geojson)", type=["geojson", "json"], key="upl_pol")
+
+        land_geojson = json.loads(land_upload.read().decode("utf-8")) if land_upload is not None else plan_layers["land_geojson"]
+        sens_geojson = json.loads(sens_upload.read().decode("utf-8")) if sens_upload is not None else plan_layers["sens_geojson"]
+        poligonal_geojson = json.loads(pol_upload.read().decode("utf-8")) if pol_upload is not None else plan_layers["poligonal_geojson"]
+
+        status_parts = ["Costa ativa" if land_geojson else "Águas abertas"]
+        if sens_geojson:
+            status_parts.append("Áreas SAO ativas")
+        if poligonal_geojson:
+            status_parts.append(f"Poligonal {active_plan['short_name']} ativa")
+        st.caption(" | ".join(status_parts))
+
+        run_clicked = st.button("Executar Simulação", type="primary", use_container_width=True)
+
+    t0_dt = _get_t0_datetime()
+
+    tab_map, tab_obs, tab_profile, tab_charts, tab_export = st.tabs(
+        [
+            "Mapa e Evolução",
+            "Observações (Campo / SAR)",
+            "Forçantes e Recolhimento",
+            "Balanço de Massa e ETAs",
+            "Exportar / Boletins PDF",
+        ]
+    )
+
+    with tab_obs:
+        _render_observations_tab()
+
+    with tab_profile:
+        st.subheader("Perfil Horário de Vento, Corrente e Taxa de Recolhimento")
+        st.caption(
+            "Convenções: Vento = direção DE ONDE sopra (0°=N, 90°=E, 180°=S, 225°=SW). "
+            "Corrente = direção PARA ONDE flui (45°=NE, 225°=SW). "
+            "Cada linha vale a partir daquela hora até a linha seguinte."
+        )
+
+        col_api, col_reset = st.columns([2, 1])
+        if col_api.button("Puxar previsão em tempo real (Open-Meteo) para o ponto atual", use_container_width=True):
+            try:
+                with st.spinner("Consultando Open-Meteo..."):
+                    df_api, warn_msg = fetch_open_meteo_profile(
+                        st.session_state.lat, st.session_state.lon, int(st.session_state.sim_hours)
+                    )
+                _set_profile_base(df_api)
+                st.session_state.metocean_msg = warn_msg
+                st.success("Perfil horário preenchido com a previsão atual.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Falha ao consultar Open-Meteo: {e}")
+
+        if col_reset.button("Restaurar tabela padrão", use_container_width=True):
+            _set_profile_base(default_profile_df())
+            st.session_state.metocean_msg = ""
+            st.rerun()
+
+        if st.session_state.metocean_msg:
+            st.warning(st.session_state.metocean_msg)
+
+        edited_df = st.data_editor(
+            st.session_state.profile_base_df,
+            key=f"profile_editor_{st.session_state.profile_editor_ver}",
+            num_rows="dynamic",
+            use_container_width=True,
+            column_config={
+                "hora": st.column_config.NumberColumn("A partir de (T+h)", min_value=0, step=1),
+                "vento_nos": st.column_config.NumberColumn("Vento (nós)", min_value=0.0, step=1.0),
+                "vento_dir_origem": st.column_config.NumberColumn("Vento de (°)", min_value=0.0, max_value=360.0, step=5.0),
+                "corrente_nos": st.column_config.NumberColumn("Corrente (nós)", min_value=0.0, step=0.1),
+                "corrente_dir_destino": st.column_config.NumberColumn("Corrente para (°)", min_value=0.0, max_value=360.0, step=5.0),
+                "onda_m": st.column_config.NumberColumn("Onda (m)", min_value=0.0, step=0.2),
+                "recolhimento_m3_h": st.column_config.NumberColumn("Recolhimento (m³/h)", min_value=0.0, step=5.0),
+            },
+        )
+        st.session_state.profile_df = edited_df
+
+    if run_clicked:
+        cfg = SimulationConfig(
+            lat=float(st.session_state.lat),
+            lon=float(st.session_state.lon),
+            oil=oil_spec,
+            discharge_mode=st.session_state.discharge_mode,
+            volume_m3=float(st.session_state.volume_m3),
+            leak_rate_m3_h=float(st.session_state.leak_rate_m3_h),
+            discharge_duration_h=float(st.session_state.discharge_duration_h),
+            sim_hours=int(st.session_state.sim_hours),
+            n_particles=int(st.session_state.n_particles),
+            wind_drift_factor=float(st.session_state.wind_factor_pct) / 100.0,
+            wind_deflection_deg=float(st.session_state.deflection_deg),
+            diffusivity_m2_s=float(st.session_state.diffusivity),
+            seed=int(st.session_state.seed),
+        )
+        with st.spinner("Calculando trajetória, espalhamento e balanço de massa..."):
+            st.session_state.sim_result = run_simulation(
+                cfg=cfg,
+                profile_df=st.session_state.profile_df,
+                land_geojson=land_geojson,
+                sensitive_geojson=sens_geojson,
+            )
+            st.session_state.export_cache = {}
+
+    with tab_map:
+        result = st.session_state.sim_result
+        selected_hour = 0
+        if result:
+            max_h = max(result["snapshots"].keys())
+            default_h = min(int(st.session_state.selected_hour), max_h) if st.session_state.selected_hour else min(5, max_h)
+            selected_hour = st.slider("Inspecionar instante da simulação (T+h)", 0, max_h, default_h)
+            st.session_state.selected_hour = selected_hour
+            snap = result["snapshots"][selected_hour]
+
+            if t0_dt is not None:
+                st.caption(f"Instante exibido: **{format_hour_label(t0_dt, selected_hour)}**")
+
+            m1, m2, m3, m4, m5, m6 = st.columns(6)
+            m1.metric("Área da Mancha", f"{snap['area_km2']:.3f} km²", f"{snap['area_ha']:.1f} ha")
+            m2.metric("Óleo no Mar", f"{snap['vol_mar_m3']:.1f} m³")
+            m3.metric("Vol. Emulsionado", f"{snap['vol_emulsionado_m3']:.1f} m³")
+            m4.metric("Encalhado", f"{snap['vol_encalhado_m3']:.1f} m³")
+            m5.metric("Evaporado", f"{snap['vol_evaporado_m3']:.1f} m³")
+            m6.metric("Dist. Centróide", f"{snap['dist_km']:.2f} km")
+        else:
+            st.info("Clique no mapa para definir a origem (ou adicionar observações), ajuste os parâmetros e clique em **Executar Simulação**.")
+
+        click_options = ["Definir Origem", "Marcar Toque Confirmado (IBAMA)", "Marcar Feição Sentinel-1 (SAR)"]
+        st.session_state.map_click_mode = st.radio(
+            "Ação ao clicar no mapa:",
+            click_options,
+            index=click_options.index(st.session_state.map_click_mode),
+            horizontal=True,
+        )
+
+        m = folium.Map(location=[st.session_state.lat, st.session_state.lon], zoom_start=int(st.session_state.map_zoom), tiles=None)
+        folium.TileLayer("OpenStreetMap", name="Mapa Base (OSM)").add_to(m)
+        folium.TileLayer(
+            tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            attr="Esri World Imagery",
+            name="Satélite (Esri)",
+        ).add_to(m)
+
+        if land_geojson:
+            folium.GeoJson(land_geojson, name="Linha de Costa (Máscara)", style_function=lambda _: {"color": "#2563EB", "weight": 1.2, "fillOpacity": 0.05}).add_to(m)
+        if sens_geojson:
+            folium.GeoJson(sens_geojson, name="Áreas Sensíveis (SAO)", style_function=lambda _: {"color": "#DC2626", "weight": 2.0, "fillColor": "#EF4444", "fillOpacity": 0.25}).add_to(m)
+        if poligonal_geojson:
+            _add_poligonal_layers(m, poligonal_geojson, active_plan)
+
+        _add_observation_layers(m, st.session_state.obs_df)
+
+        folium.Marker(
+            [st.session_state.lat, st.session_state.lon],
+            tooltip=f"Origem: {st.session_state.lat:.5f}, {st.session_state.lon:.5f}",
+            icon=folium.Icon(color="red", icon="tint", prefix="fa"),
+        ).add_to(m)
+
+        if result:
+            snap = result["snapshots"][selected_hour]
+            if len(result["centroid_track"]) > 1:
+                folium.PolyLine(result["centroid_track"][: selected_hour + 1], color="#F59E0B", weight=3, dash_array="6,6", tooltip="Trajetória do centróide").add_to(m)
+            if snap["slick_geojson"]:
+                folium.GeoJson(
+                    snap["slick_geojson"],
+                    name=f"Mancha T+{selected_hour}h",
+                    style_function=lambda _: {"color": "#111827", "weight": 1.5, "fillColor": oil_spec.color_hex, "fillOpacity": 0.60},
+                    tooltip=f"{format_hour_label(t0_dt, selected_hour)} | Área: {snap['area_km2']:.3f} km² | No mar: {snap['vol_mar_m3']:.1f} m³",
+                ).add_to(m)
+            for pt in snap["beached_points"]:
+                folium.CircleMarker(location=pt, radius=3, color="#B91C1C", fill=True, fill_opacity=0.9, tooltip="Óleo encalhado na costa (simulado)").add_to(m)
+
+        folium.LayerControl().add_to(m)
+        map_state = st_folium(m, width=None, height=560, returned_objects=["last_clicked", "zoom"])
+
+        if map_state and map_state.get("zoom"):
+            st.session_state.map_zoom = int(map_state["zoom"])
+
+        if map_state and map_state.get("last_clicked"):
+            click_lat = round(float(map_state["last_clicked"]["lat"]), 5)
+            click_lon = round(float(map_state["last_clicked"]["lng"]), 5)
+            click_key = f"{st.session_state.map_click_mode}:{click_lat},{click_lon}"
+            if click_key != st.session_state.last_click_key:
+                st.session_state.last_click_key = click_key
+                if st.session_state.map_click_mode == "Definir Origem":
+                    st.session_state.lat = click_lat
+                    st.session_state.lon = click_lon
+                else:
+                    is_sar = "Sentinel-1" in st.session_state.map_click_mode
+                    new_row = pd.DataFrame([{
+                        "tipo": OBS_SAR if is_sar else OBS_TOUCH,
+                        "local": f"{'Feição SAR' if is_sar else 'Toque'} #{len(st.session_state.obs_df) + 1}",
+                        "lat": click_lat, "lon": click_lon,
+                        "data_hora": t0_dt.strftime("%d/%m/%Y %H:%M") if t0_dt else "",
+                        "observacao": "",
+                    }])
+                    _set_obs_base(pd.concat([st.session_state.obs_df, new_row], ignore_index=True))
+                st.rerun()
+
+    with tab_charts:
+        result = st.session_state.sim_result
+        if not result:
+            st.info("Execute a simulação para visualizar o balanço de massa e a tabela de marcos.")
+        else:
+            df_sum = _enrich_summary_df(result["summary_df"], t0_dt)
+            x_vals = df_sum["Data/Hora Real"] if t0_dt is not None else df_sum["Hora (T+h)"]
+
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=x_vals, y=df_sum["No Mar (m³)"], stackgroup="one", name="Óleo no Mar (m³)"))
+            fig.add_trace(go.Scatter(x=x_vals, y=df_sum["Encalhado (m³)"], stackgroup="one", name="Encalhado (m³)"))
+            fig.add_trace(go.Scatter(x=x_vals, y=df_sum["Evaporado (m³)"], stackgroup="one", name="Evaporado (m³)"))
+            fig.add_trace(go.Scatter(x=x_vals, y=df_sum["Recolhido (m³)"], stackgroup="one", name="Recolhido (m³)"))
+            fig.add_trace(go.Scatter(x=x_vals, y=df_sum["Emulsionado Total (m³)"], mode="lines+markers", line=dict(color="#111827", width=2.5, dash="dot"), name="Volume Emulsionado a Bombear (m³)"))
+            fig.update_layout(title="Balanço de Massa Horário e Volume Emulsionado", xaxis_title="Data/Hora Real" if t0_dt is not None else "Tempo (T+h)", yaxis_title="Volume (m³)", hovermode="x unified", height=420)
+            st.plotly_chart(fig, use_container_width=True)
+
+            if result["etas"]:
+                st.subheader("Tempo Estimado de Chegada (ETA) em Áreas Sensíveis")
+                st.dataframe(_enrich_etas_df(result["etas"], t0_dt), use_container_width=True, hide_index=True)
+
+            st.subheader("Tabela de Marcos Horários")
+            st.dataframe(df_sum, use_container_width=True, hide_index=True)
+
+    with tab_export:
+        st.subheader("1. Salvar Cenário e Dados Geográficos")
+        scen_json = json.dumps(_current_scenario_dict(), ensure_ascii=False, indent=2).encode("utf-8")
+        st.download_button("Salvar Configuração do Cenário (.json)", data=scen_json, file_name="simderiva_cenario.json", mime="application/json", use_container_width=True)
+
+        result = st.session_state.sim_result
+        if not result:
+            st.caption("Execute uma simulação para liberar boletins PDF, imagens de storyboard e exportações geográficas.")
+        else:
+            df_export = _enrich_summary_df(result["summary_df"], t0_dt)
+            e1, e2, e3 = st.columns(3)
+            e1.download_button("Baixar Manchas (.geojson — QGIS)", data=to_geojson_bytes(result, st.session_state.lat, st.session_state.lon), file_name="simderiva_manchas.geojson", mime="application/geo+json", use_container_width=True)
+            e2.download_button("Baixar Manchas (.kml — Google Earth)", data=to_kml_bytes(result, st.session_state.lat, st.session_state.lon, st.session_state.oil_name), file_name="simderiva_manchas.kml", mime="application/vnd.google-earth.kml+xml", use_container_width=True)
+            e3.download_button("Baixar Tabela de Marcos (.csv)", data=to_csv_bytes(df_export), file_name="simderiva_marcos.csv", mime="text/csv", use_container_width=True)
+
+            st.download_button("Exportar Pacote Verdade de Campo (.json — p/ futuro portal SimCell/ICS-201)", data=to_field_truth_package_bytes(_current_scenario_dict(), result, st.session_state.lat, st.session_state.lon), file_name="simderiva_verdade_campo.json", mime="application/json", use_container_width=True)
+
+            st.divider()
+            st.subheader("2. Boletins PDF e Imagens de Storyboard")
+            rc1, rc2 = st.columns(2)
+            framing_mode = rc1.selectbox("Modo de enquadramento do mapa", ["Visão Geral Fixa", "Zoom Tático", "Mapa Duplo"], index=0)
+            basemap_choice = rc2.selectbox("Mapa base das imagens", ["Satélite (Esri)", "Mapa Base (OSM)", "Sem Mapa Base (Vetor)"], index=0)
+            header_subtitle = st.text_input("Subtítulo do cabeçalho dos boletins", value="Boletim de Monitoramento / Sobrevoo — SimDeriva")
+
+            all_hours = sorted(result["snapshots"].keys())
+            default_sel = [h for h in all_hours if h <= min(max(all_hours), 11)]
+            selected_hours = st.multiselect("Marcos horários a incluir nos pacotes", options=all_hours, default=default_sel, format_func=lambda h: format_hour_label(t0_dt, h))
+
+            opts = ReportOptions(
+                scenario_name=st.session_state.scenario_name,
+                oil_name=st.session_state.oil_name,
+                t0_dt=t0_dt,
+                is_exercise=bool(st.session_state.is_exercise),
+                header_subtitle=header_subtitle,
+                framing_mode=framing_mode,
+                basemap=basemap_choice,
+                dpi=180,
+                plan_label=f"Poligonal {active_plan['short_name']}",
+                poligonal_style=active_plan.get("poligonal_style", "generic"),
+            )
+
+            cur_h = int(st.session_state.selected_hour)
+            b1, b2, b3, b4 = st.columns(4)
+            if b1.button(f"Gerar Boletim T+{cur_h}h (PDF)", use_container_width=True):
+                with st.spinner("Renderizando mapa e montando PDF..."):
+                    st.session_state.export_cache["single_pdf"] = (
+                        f"Boletim_{format_file_stamp(t0_dt, cur_h)}.pdf",
+                        build_single_hour_pdf_bytes(result, cur_h, st.session_state.lat, st.session_state.lon, oil_spec.color_hex, opts, land_geojson, sens_geojson, poligonal_geojson, observations_df=st.session_state.obs_df),
+                    )
+            if b2.button("Gerar Kit de Injects (ZIP de PDFs)", use_container_width=True, disabled=not selected_hours):
+                with st.spinner(f"Gerando {len(selected_hours)} boletins PDF individuais..."):
+                    st.session_state.export_cache["injects_zip"] = (
+                        "simderiva_kit_injects_pdfs.zip",
+                        build_injects_zip_bytes(result, selected_hours, st.session_state.lat, st.session_state.lon, oil_spec.color_hex, opts, land_geojson, sens_geojson, poligonal_geojson, observations_df=st.session_state.obs_df),
+                    )
+            if b3.button("Gerar Caderno Completo (PDF)", use_container_width=True, disabled=not selected_hours):
+                with st.spinner(f"Montando caderno completo ({len(selected_hours) + 1} páginas)..."):
+                    st.session_state.export_cache["booklet_pdf"] = (
+                        "simderiva_caderno_completo.pdf",
+                        build_complete_booklet_pdf_bytes(result, selected_hours, st.session_state.lat, st.session_state.lon, oil_spec.color_hex, opts, land_geojson, sens_geojson, poligonal_geojson, observations_df=st.session_state.obs_df),
+                    )
+            if b4.button("Gerar Storyboard (ZIP PNGs)", type="primary", use_container_width=True, disabled=not selected_hours):
+                with st.spinner(f"Exportando {len(selected_hours)} PNGs + manifest.json..."):
+                    st.session_state.export_cache["storyboard_zip"] = (
+                        "simderiva_storyboard_pngs.zip",
+                        build_storyboard_png_zip_bytes(result, selected_hours, st.session_state.lat, st.session_state.lon, oil_spec.color_hex, opts, land_geojson, sens_geojson, poligonal_geojson, observations_df=st.session_state.obs_df),
+                    )
+
+            cache = st.session_state.export_cache
+            if cache:
+                st.success("Arquivos prontos para download:")
+                dcols = st.columns(4)
+                if "single_pdf" in cache:
+                    fn, data = cache["single_pdf"]
+                    dcols[0].download_button("Baixar Boletim PDF", data=data, file_name=fn, mime="application/pdf", use_container_width=True)
+                if "injects_zip" in cache:
+                    fn, data = cache["injects_zip"]
+                    dcols[1].download_button("Baixar Kit Injects (.zip)", data=data, file_name=fn, mime="application/zip", use_container_width=True)
+                if "booklet_pdf" in cache:
+                    fn, data = cache["booklet_pdf"]
+                    dcols[2].download_button("Baixar Caderno (.pdf)", data=data, file_name=fn, mime="application/pdf", use_container_width=True)
+                if "storyboard_zip" in cache:
+                    fn, data = cache["storyboard_zip"]
+                    dcols[3].download_button("Baixar Storyboard (.zip)", data=data, file_name=fn, mime="application/zip", use_container_width=True)
+
+# =============================================================================
+# RAMO B: REGIONAL / MANCHAS ÓRFÃS — GRADE 2D (REGRESSIVO + MULTI-DIAS)
+# =============================================================================
+else:
+    land_geojson = plan_layers["land_geojson"]
+
+    with st.sidebar:
+        st.divider()
+        st.header("2. Modelagem Regional (Grade 2D)")
+        reg_modes = [
+            "Encadeado (Regressivo → Progressivo)",
+            "Somente Regressivo (Hindcast)",
+            "Somente Progressivo (Multi-Dias)",
+        ]
+        st.session_state.reg_mode = st.selectbox(
+            "Fluxo de modelagem",
+            options=reg_modes,
+            index=reg_modes.index(st.session_state.reg_mode),
+        )
+
+        st.caption("Data e hora de referência dos toques ou da detecção (em UTC):")
+        rc1, rc2 = st.columns(2)
+        st.session_state.reg_date = rc1.date_input("Data ref. (UTC)", value=st.session_state.reg_date, format="DD/MM/YYYY")
+        st.session_state.reg_time = rc2.time_input("Hora ref. (UTC)", value=st.session_state.reg_time, step=900)
+
+        if "Regressivo" in st.session_state.reg_mode:
+            st.session_state.reg_back_days = st.slider(
+                "Regressão no passado (dias)", min_value=1, max_value=30, value=int(st.session_state.reg_back_days)
+            )
+        if "Progressivo" in st.session_state.reg_mode:
+            st.session_state.reg_fwd_days = st.slider(
+                "Projeção futura a partir da ref. (dias)", min_value=1, max_value=7, value=int(st.session_state.reg_fwd_days)
+            )
+
+        st.divider()
+        st.header("3. Pontos de Entrada")
+        seed_sources = [
+            "Toques Confirmados (aba Observações)",
+            "Feições Sentinel-1 (aba Observações)",
+            "Coordenada Manual abaixo",
+        ]
+        st.session_state.reg_seed_source = st.radio(
+            "Partir de:",
+            options=seed_sources,
+            index=seed_sources.index(st.session_state.reg_seed_source),
+        )
+        if st.session_state.reg_mode == "Encadeado (Regressivo → Progressivo)":
+            st.session_state.reg_include_sar_fwd = st.checkbox(
+                "Incluir Feições Sentinel-1 na 2ª etapa (Progressiva)",
+                value=bool(st.session_state.reg_include_sar_fwd),
+            )
+
+        mc1, mc2 = st.columns(2)
+        st.session_state.lat = mc1.number_input("Lat. manual", value=float(st.session_state.lat), format="%.5f", step=0.05)
+        st.session_state.lon = mc2.number_input("Lon. manual", value=float(st.session_state.lon), format="%.5f", step=0.05)
+
+        with st.expander("Parâmetros da Grade 2D e Alerta Costeiro"):
+            st.session_state.reg_grid_size = st.select_slider("Resolução da grade (N×N nós)", options=[4, 5, 6], value=int(st.session_state.reg_grid_size))
+            st.session_state.reg_grid_pad = st.slider("Margem da grade (°)", 1.5, 5.0, float(st.session_state.reg_grid_pad), 0.5)
+            st.session_state.reg_alert_km = st.slider("Buffer Linha de Costa em Alerta (km)", 5.0, 40.0, float(st.session_state.reg_alert_km), 1.0)
+            st.session_state.reg_n_particles = st.slider("Nº de partículas", 200, 1200, int(st.session_state.reg_n_particles), 100)
+            st.session_state.reg_wind_pct = st.slider("Arraste pelo vento (%)", 1.0, 5.0, float(st.session_state.reg_wind_pct), 0.1)
+            st.session_state.reg_deflection = st.slider("Deflexão Coriolis/Ekman (°)", 0.0, 25.0, float(st.session_state.reg_deflection), 1.0)
+            st.session_state.reg_diffusivity = st.slider("Difusividade regional (m²/s)", 5.0, 50.0, float(st.session_state.reg_diffusivity), 1.0)
+
+        st.caption("Costa nacional ativa" if land_geojson else "Sem linha de costa (rode scripts/migrar_estrutura_planos.py)")
+        run_reg_clicked = st.button("Baixar Grade 2D (Open-Meteo) e Executar", type="primary", use_container_width=True)
+
+    tab_rmap, tab_robs, tab_rexport = st.tabs(
+        ["Mapa Situacional (Regional)", "Observações (Campo / SAR)", "Resultados e Exportação Situacional"]
+    )
+
+    with tab_robs:
+        _render_observations_tab()
+
+    if run_reg_clicked:
+        obs_df_cur = st.session_state.obs_df
+        src = st.session_state.reg_seed_source
+        if "Toques Confirmados" in src:
+            seeds = _extract_obs_points(obs_df_cur, only_touch=True)
+        elif "Sentinel-1" in src:
+            seeds = _extract_obs_points(obs_df_cur, only_sar=True)
+        else:
+            seeds = [(float(st.session_state.lat), float(st.session_state.lon))]
+
+        if not seeds:
+            st.sidebar.warning("Nenhum ponto cadastrado nessa categoria — usando a coordenada manual informada.")
+            seeds = [(float(st.session_state.lat), float(st.session_state.lon))]
+
+        extra_fwd = (
+            _extract_obs_points(obs_df_cur, only_sar=True)
+            if (st.session_state.reg_mode == "Encadeado (Regressivo → Progressivo)" and st.session_state.reg_include_sar_fwd)
+            else None
+        )
+
+        rcfg = RegionalConfig(
+            mode=st.session_state.reg_mode,
+            ref_dt_utc=datetime.combine(st.session_state.reg_date, st.session_state.reg_time),
+            backward_days=int(st.session_state.reg_back_days),
+            forward_days=int(st.session_state.reg_fwd_days),
+            n_particles=int(st.session_state.reg_n_particles),
+            wind_drift_factor=float(st.session_state.reg_wind_pct) / 100.0,
+            wind_deflection_deg=float(st.session_state.reg_deflection),
+            diffusivity_m2_s=float(st.session_state.reg_diffusivity),
+            grid_size=int(st.session_state.reg_grid_size),
+            grid_pad_deg=float(st.session_state.reg_grid_pad),
+            alert_buffer_km=float(st.session_state.reg_alert_km),
+        )
+        try:
+            with st.spinner("Consultando grade 2D (vento + correntes) na Open-Meteo e integrando trajetórias..."):
+                st.session_state.reg_result = run_regional_analysis(
+                    cfg=rcfg,
+                    seed_points=seeds,
+                    land_geojson=land_geojson,
+                    extra_forward_points=extra_fwd,
+                )
+                st.session_state.reg_export_cache = {}
+        except Exception as e:
+            st.error(f"Falha na modelagem regional: {e}")
+
+    with tab_rmap:
+        reg_res = st.session_state.reg_result
+        if reg_res:
+            ginfo = reg_res["grid_info"]
+            if ginfo.get("warning"):
+                st.warning(ginfo["warning"])
+
+            eo = reg_res.get("estimated_origin")
+            n_beach = len(reg_res["forward"]["beached_records"]) if reg_res.get("forward") else 0
+
+            rm1, rm2, rm3, rm4 = st.columns(4)
+            rm1.metric(
+                "Origem Estimada (Regressiva)",
+                f"{eo['lat']:.4f}, {eo['lon']:.4f}" if eo else "N/A",
+                eo["dt_label"] if eo else "Somente progressivo",
+            )
+            rm2.metric("Linha de Costa em Alerta", f"{reg_res['alert_coast_km']:.1f} km")
+            rm3.metric("Toques Projetados (Modelo)", f"{n_beach} pontos")
+            rm4.metric(
+                "Grade 2D Open-Meteo",
+                f"{ginfo['n_nodes']} nós ({ginfo['n_hours']}h)",
+                "Vento + Correntes" if ginfo["has_currents"] else "Somente Vento",
+            )
+        else:
+            st.info(
+                "Marque os **Toques Confirmados** e/ou **Feições Sentinel-1** clicando no mapa (ou na aba Observações), "
+                "ajuste os dias de regressão/projeção na barra lateral e clique em **Baixar Grade 2D (Open-Meteo) e Executar**."
+            )
+
+        click_options_reg = ["Definir Origem", "Marcar Toque Confirmado (IBAMA)", "Marcar Feição Sentinel-1 (SAR)"]
+        st.session_state.map_click_mode = st.radio(
+            "Ação ao clicar no mapa:",
+            click_options_reg,
+            index=click_options_reg.index(st.session_state.map_click_mode),
+            horizontal=True,
+            key="reg_click_radio",
+        )
+
+        center_lat, center_lon = float(st.session_state.lat), float(st.session_state.lon)
+        if reg_res and reg_res.get("seed_points"):
+            center_lat = float(sum(p[0] for p in reg_res["seed_points"]) / len(reg_res["seed_points"]))
+            center_lon = float(sum(p[1] for p in reg_res["seed_points"]) / len(reg_res["seed_points"]))
+
+        m = folium.Map(location=[center_lat, center_lon], zoom_start=int(st.session_state.map_zoom), tiles=None)
+        folium.TileLayer(
+            tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            attr="Esri World Imagery",
+            name="Satélite (Esri)",
+        ).add_to(m)
+        folium.TileLayer("OpenStreetMap", name="Mapa Base (OSM)").add_to(m)
+
+        if land_geojson:
+            folium.GeoJson(
+                land_geojson,
+                name="Linha de Costa (Máscara)",
+                show=False,
+                style_function=lambda _: {"color": "#94A3B8", "weight": 1.0, "fillOpacity": 0.03},
+            ).add_to(m)
+
+        if reg_res:
+            back = reg_res.get("backward")
+            if back and back.get("corridor_geojson"):
+                folium.GeoJson(
+                    back["corridor_geojson"],
+                    name="1ª Modelagem Regressiva (Corredor)",
+                    style_function=lambda _: {"color": "#166534", "weight": 1.5, "fillColor": "#65FF00", "fillOpacity": 0.62},
+                    tooltip=f"1ª Modelagem Regressiva ({back['end_dt_utc'].strftime('%d/%m %H:%M UTC')} → {back['start_dt_utc'].strftime('%d/%m %H:%M UTC')})",
+                ).add_to(m)
+            if back and back.get("end_envelope_geojson"):
+                folium.GeoJson(
+                    back["end_envelope_geojson"],
+                    name="Envelope Provável de Origem",
+                    style_function=lambda _: {"color": "#15803D", "weight": 2.0, "dashArray": "5,5", "fillColor": "#22C55E", "fillOpacity": 0.30},
+                    tooltip="Zona provável de origem estimada pela regressão",
+                ).add_to(m)
+
+            fwd = reg_res.get("forward")
+            if fwd and fwd.get("corridor_geojson"):
+                folium.GeoJson(
+                    fwd["corridor_geojson"],
+                    name="2ª Modelagem Progressiva (Corredor)",
+                    style_function=lambda _: {"color": "#0F766E", "weight": 1.5, "fillColor": "#00F0D5", "fillOpacity": 0.58},
+                    tooltip=f"2ª Modelagem Progressiva ({fwd['start_dt_utc'].strftime('%d/%m %H:%M UTC')} → {fwd['end_dt_utc'].strftime('%d/%m %H:%M UTC')})",
+                ).add_to(m)
+
+            if reg_res.get("alert_coast_geojson"):
+                fg_alert = folium.FeatureGroup(name=f"Linha de Costa em Alerta ({reg_res['alert_coast_km']:.0f} km)", show=True)
+                folium.GeoJson(
+                    reg_res["alert_coast_geojson"],
+                    style_function=lambda _: {"color": "#111827", "weight": 6.5, "opacity": 0.95},
+                ).add_to(fg_alert)
+                folium.GeoJson(
+                    reg_res["alert_coast_geojson"],
+                    style_function=lambda _: {"color": "#FACC15", "weight": 3.5, "opacity": 1.0},
+                    tooltip=f"Linha de Costa em Alerta (~{reg_res['alert_coast_km']:.1f} km)",
+                ).add_to(fg_alert)
+                fg_alert.add_to(m)
+
+            eo = reg_res.get("estimated_origin")
+            if eo:
+                folium.Marker(
+                    [eo["lat"], eo["lon"]],
+                    tooltip=f"Origem Estimada: {eo['lat']:.5f}, {eo['lon']:.5f} ({eo['dt_label']})",
+                    icon=folium.Icon(color="green", icon="crosshairs", prefix="fa"),
+                ).add_to(m)
+
+            la0, la1, lo0, lo1 = reg_res["grid_info"]["bbox"]
+            folium.Polygon(
+                locations=[[la0, lo0], [la0, lo1], [la1, lo1], [la1, lo0]],
+                color="#94A3B8",
+                weight=1.2,
+                dash_array="4,4",
+                fill=False,
+                tooltip="Domínio da Grade 2D Open-Meteo",
+            ).add_to(folium.FeatureGroup(name="Domínio Grade 2D (Open-Meteo)", show=False).add_to(m))
+
+        _add_observation_layers(m, st.session_state.obs_df)
+
+        if st.session_state.reg_seed_source == "Coordenada Manual abaixo":
+            folium.Marker(
+                [st.session_state.lat, st.session_state.lon],
+                tooltip=f"Ponto manual: {st.session_state.lat:.5f}, {st.session_state.lon:.5f}",
+                icon=folium.Icon(color="orange", icon="map-pin", prefix="fa"),
+            ).add_to(m)
+
+        folium.LayerControl().add_to(m)
+        map_state = st_folium(m, width=None, height=580, returned_objects=["last_clicked", "zoom"], key="reg_map")
+
+        if map_state and map_state.get("zoom"):
+            st.session_state.map_zoom = int(map_state["zoom"])
+
+        if map_state and map_state.get("last_clicked"):
+            click_lat = round(float(map_state["last_clicked"]["lat"]), 5)
+            click_lon = round(float(map_state["last_clicked"]["lng"]), 5)
+            click_key = f"REG:{st.session_state.map_click_mode}:{click_lat},{click_lon}"
+            if click_key != st.session_state.last_click_key:
+                st.session_state.last_click_key = click_key
+                if st.session_state.map_click_mode == "Definir Origem":
+                    st.session_state.lat = click_lat
+                    st.session_state.lon = click_lon
+                else:
+                    is_sar = "Sentinel-1" in st.session_state.map_click_mode
+                    ref_dt = datetime.combine(st.session_state.reg_date, st.session_state.reg_time)
+                    new_row = pd.DataFrame([{
+                        "tipo": OBS_SAR if is_sar else OBS_TOUCH,
+                        "local": f"{'Feição SAR' if is_sar else 'Toque'} #{len(st.session_state.obs_df) + 1}",
+                        "lat": click_lat, "lon": click_lon,
+                        "data_hora": ref_dt.strftime("%d/%m/%Y %H:%M UTC"),
+                        "observacao": "",
+                    }])
+                    _set_obs_base(pd.concat([st.session_state.obs_df, new_row], ignore_index=True))
+                st.rerun()
+
+    with tab_rexport:
+        reg_res = st.session_state.reg_result
+        if not reg_res:
+            st.info("Execute a modelagem regional para visualizar os marcos diários e exportar o Mapa Situacional.")
+        else:
+            st.subheader("1. Mapa Situacional (PDF / PNG) e Camadas QGIS (GeoJSON)")
+            ec1, ec2 = st.columns([2, 1])
+            st.session_state.reg_title = ec1.text_input("Título do Mapa Situacional", value=st.session_state.reg_title)
+            reg_basemap = ec2.selectbox("Mapa base", ["Satélite (Esri)", "Mapa Base (OSM)", "Sem Mapa Base (Vetor)"], index=0, key="reg_bm")
+
+            rb1, rb2, rb3 = st.columns(3)
+            rb1.download_button(
+                "Baixar Camadas Situacionais (.geojson — QGIS)",
+                data=regional_to_geojson_bytes(reg_res, st.session_state.obs_df),
+                file_name="simderiva_situacional_regional.geojson",
+                mime="application/geo+json",
+                use_container_width=True,
+            )
+            if rb2.button("Gerar Mapa Situacional (PNG)", use_container_width=True):
+                with st.spinner("Renderizando Mapa Situacional em alta definição..."):
+                    png_b, _ = render_situational_map_png(
+                        reg_res, title=st.session_state.reg_title, basemap=reg_basemap,
+                        land_geojson=land_geojson, observations_df=st.session_state.obs_df, dpi=180,
+                    )
+                    st.session_state.reg_export_cache["png"] = png_b
+
+            if rb3.button("Gerar Mapa Situacional (PDF A4)", type="primary", use_container_width=True):
+                with st.spinner("Montando Mapa Situacional em PDF..."):
+                    pdf_b = build_situational_pdf_bytes(
+                        reg_res, title=st.session_state.reg_title, basemap=reg_basemap,
+                        land_geojson=land_geojson, observations_df=st.session_state.obs_df,
+                    )
+                    st.session_state.reg_export_cache["pdf"] = pdf_b
+
+            rcache = st.session_state.reg_export_cache
+            if rcache:
+                dc1, dc2 = st.columns(2)
+                if "png" in rcache:
+                    dc1.download_button("Baixar Mapa Situacional (.png)", data=rcache["png"], file_name="simderiva_mapa_situacional.png", mime="image/png", use_container_width=True)
+                if "pdf" in rcache:
+                    dc2.download_button("Baixar Mapa Situacional (.pdf)", data=rcache["pdf"], file_name="simderiva_mapa_situacional.pdf", mime="application/pdf", use_container_width=True)
+
+            st.divider()
+            st.subheader("2. Síntese para Despacho (CISMAR / Capitania / CENSIPAM / Nupaems)")
+            eo = reg_res.get("estimated_origin")
+            eo_txt = (
+                f"- Origem provável estimada (regressiva): {eo['dt_label']} | Lat/Lon: ({eo['lat']:.6f}; {eo['lon']:.6f})\n"
+                if eo
+                else "- Origem estimada: não executada (modo somente progressivo).\n"
+            )
+            dispatch_text = (
+                f"TRIAGEM EXPEDITA DE DERIVA — SIMDERIVA (IBAMA)\n"
+                f"- Referência: {reg_res['ref_dt_utc'].strftime('%d/%m/%Y %H:%M UTC')} | Modo: {reg_res['mode']}\n"
+                f"{eo_txt}"
+                f"- Extensão estimada da Linha de Costa em Alerta: {reg_res['alert_coast_km']:.1f} km\n"
+                f"- Grade 2D Open-Meteo: {reg_res['grid_info']['n_nodes']} nós ({'Vento + Correntes' if reg_res['grid_info']['has_currents'] else 'Somente Vento'})\n"
+                f"- Anexo recomendado para cruzamento AIS/SISTRAM/Sentinel-1: simderiva_situacional_regional.geojson"
+            )
+            st.code(dispatch_text, language="text")
+
+            if reg_res.get("backward") is not None and not reg_res["backward"]["daily_df"].empty:
+                st.subheader("Marcos Diários — 1ª Modelagem Regressiva")
+                st.dataframe(reg_res["backward"]["daily_df"], use_container_width=True, hide_index=True)
+
+            if reg_res.get("forward") is not None and not reg_res["forward"]["daily_df"].empty:
+                st.subheader("Marcos Diários — 2ª Modelagem Progressiva")
+                st.dataframe(reg_res["forward"]["daily_df"], use_container_width=True, hide_index=True)
