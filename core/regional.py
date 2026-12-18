@@ -3,7 +3,7 @@ import json
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib
 
@@ -36,6 +36,7 @@ from core.pdf_report import (
 )
 
 METERS_PER_DEG_LAT = 111320.0
+EARTH_RADIUS_KM = 6371.0
 KMH_TO_MS = 1.0 / 3.6
 HEADERS = {"User-Agent": "SimDeriva-IBAMA/1.0 (https://github.com/tlfarani/simderiva)"}
 
@@ -43,18 +44,24 @@ WEATHER_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 WEATHER_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 MARINE_API_URL = "https://marine-api.open-meteo.com/v1/marine"
 
+CDSE_ODATA_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
+CDSE_STAC_URL = "https://stac.dataspace.copernicus.eu/v1/search"
+
 CURR_SRC_OPENMETEO = "Open-Meteo Marine (Padrão, gratuito)"
 CURR_SRC_CMEMS = "Copernicus Marine — CMEMS (~9 km, conta gratuita)"
+
+SeedInput = Union[Tuple[float, float], Dict[str, Any]]
 
 
 @dataclass
 class RegionalConfig:
     mode: str = "Encadeado (Regressivo → Progressivo)"
     ref_dt_utc: datetime = datetime(2026, 12, 17, 15, 0)
-    backward_days: int = 10
-    forward_days: int = 5
+    backward_days: int = 16
+    forward_days: int = 4
+    beaching_window_h: float = 24.0     # Janela retroativa de incerteza de chegada na praia (0 a 48h)
     n_particles: int = 600
-    wind_drift_factor: float = 0.03
+    wind_drift_factor: float = 0.005    # 0.5% padrão para óleo intemperizado / pelotas em longa deriva
     wind_deflection_deg: float = 15.0
     diffusivity_m2_s: float = 18.0
     grid_size: int = 5
@@ -75,6 +82,70 @@ def _round_coords(obj: Any, ndigits: int = 5) -> Any:
     if isinstance(obj, dict):
         return {k: _round_coords(v, ndigits) for k, v in obj.items()}
     return obj
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * EARTH_RADIUS_KM * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def parse_utc_datetime(val: Any, fallback_dt: datetime) -> datetime:
+    """Converte strings de data/hora (BR ou ISO) para datetime UTC naive; usa fallback_dt se vazio."""
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return fallback_dt
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None)
+
+    s = str(val).strip()
+    if not s:
+        return fallback_dt
+    s_clean = s.replace("UTC", "").replace("utc", "").replace("Z", "").strip()
+
+    try:
+        return datetime.fromisoformat(s_clean).replace(tzinfo=None)
+    except ValueError:
+        pass
+
+    for fmt in (
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y %Hh%M",
+        "%d/%m/%Y %Hh",
+        "%d/%m/%Y",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+    ):
+        try:
+            dt = datetime.strptime(s_clean, fmt)
+            if fmt in ("%d/%m/%Y", "%Y-%m-%d"):
+                dt = dt.replace(hour=fallback_dt.hour, minute=fallback_dt.minute)
+            return dt
+        except ValueError:
+            continue
+
+    return fallback_dt
+
+
+def _normalize_seed_points(seeds: List[SeedInput], fallback_dt: datetime) -> List[Dict[str, Any]]:
+    """Aceita tuplas (lat, lon) ou dicionários {lat, lon, dt_utc/data_hora, label}."""
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(seeds, start=1):
+        if isinstance(item, dict):
+            lat = float(item["lat"])
+            lon = float(item["lon"])
+            raw_dt = item.get("dt_utc") if item.get("dt_utc") is not None else item.get("data_hora")
+            dt_utc = parse_utc_datetime(raw_dt, fallback_dt)
+            label = str(item.get("label") or item.get("local") or f"Ponto {idx}").strip()
+        else:
+            lat, lon = float(item[0]), float(item[1])
+            dt_utc = fallback_dt
+            label = f"Ponto {idx}"
+        out.append({"lat": lat, "lon": lon, "dt_utc": dt_utc, "label": label})
+    return out
 
 
 def _fill_spatial_nans(arr: np.ndarray, default_val: float = 0.0) -> np.ndarray:
@@ -116,9 +187,9 @@ def _curr_to_uv(speed_ms: np.ndarray, dir_to_deg: np.ndarray) -> Tuple[np.ndarra
     return speed_ms * np.sin(to_rad), speed_ms * np.cos(to_rad)
 
 
-def build_grid_bbox(seed_points: List[Tuple[float, float]], pad_deg: float = 2.5) -> Tuple[float, float, float, float]:
-    lats = [p[0] for p in seed_points]
-    lons = [p[1] for p in seed_points]
+def build_grid_bbox(seed_points: List[Dict[str, Any]], pad_deg: float = 2.5) -> Tuple[float, float, float, float]:
+    lats = [p["lat"] for p in seed_points]
+    lons = [p["lon"] for p in seed_points]
     lat_min = max(-60.0, min(lats) - pad_deg)
     lat_max = min(15.0, max(lats) + pad_deg)
     lon_min = max(-60.0, min(lons) - pad_deg)
@@ -132,14 +203,173 @@ def build_grid_bbox(seed_points: List[Tuple[float, float]], pad_deg: float = 2.5
     return round(lat_min, 3), round(lat_max, 3), round(lon_min, 3), round(lon_max, 3)
 
 
-def build_copernicus_browser_url(lat: float, lon: float, center_dt_utc: datetime, window_days: int = 2) -> str:
-    """Gera link direto do Copernicus Data Space Browser centrado na origem estimada para busca de Sentinel-1 SAR."""
+def build_copernicus_browser_url(
+    lat: float,
+    lon: float,
+    center_dt_utc: datetime,
+    window_days: int = 2,
+    zoom: int = 9,
+) -> str:
+    """Gera link direto do Copernicus Data Space Browser centrado na área para inspeção de Sentinel-1 SAR (VV/VH)."""
     t_from = (center_dt_utc - timedelta(days=window_days)).strftime("%Y-%m-%dT00:00:00.000Z")
     t_to = (center_dt_utc + timedelta(days=window_days)).strftime("%Y-%m-%dT23:59:59.999Z")
     return (
-        f"https://browser.dataspace.copernicus.eu/?zoom=9&lat={lat:.5f}&lng={lon:.5f}"
+        f"https://browser.dataspace.copernicus.eu/?zoom={zoom}&lat={lat:.5f}&lng={lon:.5f}"
         f"&fromTime={t_from}&toTime={t_to}&datasetId=S1_AWS_IW_VVVH"
     )
+
+
+def _parse_s1_polarization(prod_name: str) -> str:
+    upper = prod_name.upper()
+    if "1SDV" in upper or "_DV_" in upper:
+        return "VV+VH"
+    if "1SSV" in upper or "_SV_" in upper:
+        return "VV"
+    if "1SDH" in upper or "_DH_" in upper:
+        return "HH+HV"
+    if "1SSH" in upper or "_SH_" in upper:
+        return "HH"
+    return "SAR IW"
+
+
+def search_sentinel1_passes(
+    bbox: Tuple[float, float, float, float],
+    start_dt_utc: datetime,
+    end_dt_utc: datetime,
+    target_geojson: Optional[Dict[str, Any]] = None,
+    origin_point: Optional[Tuple[float, float]] = None,
+    max_results: int = 25,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """
+    Consulta passagens gratuitas do satélite Sentinel-1 (modo IW_GRD) sobre a área de busca
+    na API aberta do Copernicus Data Space Ecosystem (OData v1 com fallback STAC v1).
+    Não requer autenticação para listagem de metadados e footprints.
+    """
+    lat_min, lat_max, lon_min, lon_max = bbox
+    start_iso = start_dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    end_iso = end_dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    target_geom = None
+    if target_geojson:
+        try:
+            target_geom = shape(target_geojson)
+            if not target_geom.is_valid:
+                target_geom = target_geom.buffer(0)
+        except Exception:
+            target_geom = None
+
+    origin_pt = Point(origin_point[1], origin_point[0]) if origin_point else None
+
+    raw_scenes: List[Dict[str, Any]] = []
+    source_used = ""
+    errors: List[str] = []
+
+    # 1) Tentativa primária: OData v1 (retorna GeoFootprint e filtra IW_GRD diretamente)
+    poly_wkt = (
+        f"POLYGON(({lon_min:.4f} {lat_min:.4f}, {lon_max:.4f} {lat_min:.4f}, "
+        f"{lon_max:.4f} {lat_max:.4f}, {lon_min:.4f} {lat_max:.4f}, {lon_min:.4f} {lat_min:.4f}))"
+    )
+    odata_filter = (
+        "Collection/Name eq 'SENTINEL-1' "
+        f"and OData.CSC.Intersects(area=geography'SRID=4326;{poly_wkt}') "
+        f"and ContentDate/Start gt {start_iso} "
+        f"and ContentDate/Start lt {end_iso} "
+        "and contains(Name,'IW_GRD')"
+    )
+    try:
+        resp = requests.get(
+            CDSE_ODATA_URL,
+            params={"$filter": odata_filter, "$orderby": "ContentDate/Start desc", "$top": str(max_results)},
+            headers=HEADERS,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        items = resp.json().get("value", [])
+        for it in items:
+            name = str(it.get("Name") or it.get("Id") or "")
+            dt_str = (it.get("ContentDate") or {}).get("Start")
+            fp = it.get("GeoFootprint")
+            if not dt_str or not fp:
+                continue
+            raw_scenes.append({"id": str(it.get("Id") or name), "name": name, "dt_str": dt_str, "footprint": fp})
+        source_used = "Copernicus Data Space (OData v1)"
+    except Exception as exc:
+        errors.append(f"OData: {str(exc)[:120]}")
+
+    # 2) Fallback: STAC v1
+    if not raw_scenes and errors:
+        try:
+            payload = {
+                "collections": ["sentinel-1-grd"],
+                "bbox": [float(lon_min), float(lat_min), float(lon_max), float(lat_max)],
+                "datetime": f"{start_iso}/{end_iso}",
+                "limit": int(max_results),
+            }
+            resp = requests.post(CDSE_STAC_URL, json=payload, headers=HEADERS, timeout=30)
+            resp.raise_for_status()
+            feats = resp.json().get("features", [])
+            for ft in feats:
+                props = ft.get("properties") or {}
+                name = str(ft.get("id") or "")
+                dt_str = props.get("datetime") or props.get("start_datetime")
+                fp = ft.get("geometry")
+                if not dt_str or not fp:
+                    continue
+                if "IW" not in name.upper() and str(props.get("sar:instrument_mode", "")).upper() != "IW":
+                    continue
+                raw_scenes.append({"id": name, "name": name, "dt_str": dt_str, "footprint": fp})
+            source_used = "Copernicus Data Space (STAC v1)"
+        except Exception as exc:
+            errors.append(f"STAC: {str(exc)[:120]}")
+
+    if not raw_scenes:
+        if errors:
+            return [], "Não foi possível consultar o catálogo Copernicus Data Space: " + " | ".join(errors)
+        return [], "Nenhuma passagem Sentinel-1 IW_GRD encontrada nesta área e janela temporal."
+
+    passes: List[Dict[str, Any]] = []
+    for sc in raw_scenes:
+        dt_utc = parse_utc_datetime(sc["dt_str"], end_dt_utc)
+        name = sc["name"]
+        fp_gj = sc["footprint"]
+        try:
+            fp_geom = shape(fp_gj)
+            c_lat, c_lon = float(fp_geom.centroid.y), float(fp_geom.centroid.x)
+        except Exception:
+            continue
+
+        covers_corridor = bool(target_geom is not None and fp_geom.intersects(target_geom))
+        covers_origin = bool(origin_pt is not None and fp_geom.contains(origin_pt))
+
+        focus_lat, focus_lon = c_lat, c_lon
+        if covers_origin and origin_point is not None:
+            focus_lat, focus_lon = origin_point[0], origin_point[1]
+        elif covers_corridor and target_geom is not None:
+            inter = fp_geom.intersection(target_geom)
+            if not inter.is_empty:
+                focus_lat, focus_lon = float(inter.centroid.y), float(inter.centroid.x)
+
+        passes.append(
+            {
+                "id": sc["id"],
+                "nome": name,
+                "satelite": name[:3].upper() if len(name) >= 3 else "S1",
+                "polarizacao": _parse_s1_polarization(name),
+                "dt_utc": dt_utc,
+                "dt_label": dt_utc.strftime("%d/%m/%Y %H:%M UTC"),
+                "cobre_corredor": covers_corridor,
+                "cobre_origem": covers_origin,
+                "lat_foco": round(focus_lat, 5),
+                "lon_foco": round(focus_lon, 5),
+                "footprint_geojson": _round_coords(fp_gj, 4),
+                "browser_url": build_copernicus_browser_url(focus_lat, focus_lon, dt_utc, window_days=0, zoom=10),
+            }
+        )
+
+    passes.sort(key=lambda p: (not p["cobre_origem"], not p["cobre_corredor"], -p["dt_utc"].timestamp()))
+    n_cov = sum(1 for p in passes if p["cobre_corredor"] or p["cobre_origem"])
+    msg = f"{len(passes)} passagem(ns) Sentinel-1 IW_GRD encontrada(s) via {source_used} ({n_cov} cobrindo o corredor/origem)."
+    return passes, msg
 
 
 def fetch_open_meteo_2d_grid(
@@ -150,10 +380,7 @@ def fetch_open_meteo_2d_grid(
     wind_deflection_deg: float = 15.0,
     fetch_marine_currents: bool = True,
 ) -> Tuple[Dict[str, Any], str]:
-    """
-    Baixa em lote a grade 2D espaço-temporal de vento (10 m) e ondas/correntes na Open-Meteo.
-    Mantém eixos de vento e corrente desacoplados para permitir substituição por CMEMS (~9 km) sem perda de resolução.
-    """
+    """Baixa em lote a grade 2D espaço-temporal de vento (10 m) e ondas/correntes na Open-Meteo."""
     lat_min, lat_max, lon_min, lon_max = bbox
     n = max(3, min(7, int(grid_size)))
     lats_1d = np.linspace(lat_min, lat_max, n)
@@ -313,7 +540,6 @@ def _interp_3d_trilinear(
     p_lon: np.ndarray,
     t_h: float,
 ) -> np.ndarray:
-    """Interpolação trilinear (tempo + bilinear lat/lon) vetorizada em NumPy puro."""
     if len(times_h) == 1:
         it0, it1, wt = 0, 0, 0.0
     else:
@@ -359,7 +585,6 @@ def interpolate_grid_uv(
     p_lon: np.ndarray,
     cur_dt_utc: datetime,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Interpola vento/onda (eixo Open-Meteo) e correntes (eixo Open-Meteo ou CMEMS nativo) em cur_dt_utc."""
     t_w_h = (cur_dt_utc - grid["t0_utc"]).total_seconds() / 3600.0
     u_w = _interp_3d_trilinear(grid["u_wind"], grid["lats"], grid["lons"], grid["times_h"], p_lat, p_lon, t_w_h)
     v_w = _interp_3d_trilinear(grid["v_wind"], grid["lats"], grid["lons"], grid["times_h"], p_lat, p_lon, t_w_h)
@@ -513,159 +738,246 @@ def extract_alert_coastline(
     return _round_coords(mapping(alert_geom), 5), round(length_km, 1)
 
 
+def _group_spread_km(p_lat: np.ndarray, p_lon: np.ndarray, p_group: np.ndarray, mask: np.ndarray, n_groups: int) -> Optional[Tuple[float, Tuple[float, float]]]:
+    """Calcula a maior distância entre centróides de grupos ativos (métrica de convergência entre praias)."""
+    centroids: List[Tuple[float, float]] = []
+    for g_id in range(n_groups):
+        gm = mask & (p_group == g_id)
+        if not np.any(gm):
+            return None
+        centroids.append((float(np.mean(p_lat[gm])), float(np.mean(p_lon[gm]))))
+
+    max_d = 0.0
+    for a in range(len(centroids)):
+        for b in range(a + 1, len(centroids)):
+            d = _haversine_km(centroids[a][0], centroids[a][1], centroids[b][0], centroids[b][1])
+            if d > max_d:
+                max_d = d
+    grand_lat = sum(c[0] for c in centroids) / len(centroids)
+    grand_lon = sum(c[1] for c in centroids) / len(centroids)
+    return max_d, (round(grand_lat, 6), round(grand_lon, 6))
+
+
 def _run_lagrangian_leg(
-    seed_points: List[Tuple[float, float]],
+    seed_points: List[Dict[str, Any]],
     grid: Dict[str, Any],
-    start_dt_utc: datetime,
-    duration_hours: int,
-    direction: int,
+    master_start_dt: datetime,
+    master_end_dt: datetime,
+    direction: int,  # -1 = regressivo (master_start > master_end), +1 = progressivo (master_start < master_end)
     cfg: RegionalConfig,
     land_mask=None,
     land_geom=None,
     rng: Optional[np.random.Generator] = None,
 ) -> Dict[str, Any]:
+    """
+    Executa uma perna lagrangiana sincronizada em UTC respeitando a data/hora individual de cada ponto
+    e a janela de incerteza de encalhe (beaching_window_h) no modo regressivo.
+    """
     rng = rng or np.random.default_rng(cfg.seed)
     n_seeds = len(seed_points)
-    per_seed = max(20, int(round(cfg.n_particles / max(1, n_seeds))))
+    per_seed = max(25, int(round(cfg.n_particles / max(1, n_seeds))))
 
-    p_lat_list, p_lon_list = [], []
-    for s_lat, s_lon in seed_points:
-        w_lat, w_lon = _nudge_off_land(s_lat, s_lon, land_mask, land_geom)
+    p_lat_list, p_lon_list, p_rel_list, p_grp_list = [], [], [], []
+    end_epoch_guard = master_end_dt.timestamp()
+
+    for g_idx, sp in enumerate(seed_points):
+        w_lat, w_lon = _nudge_off_land(sp["lat"], sp["lon"], land_mask, land_geom)
         cos_lat = max(math.cos(math.radians(w_lat)), 0.15)
         jx = rng.normal(0.0, 450.0, per_seed)
         jy = rng.normal(0.0, 450.0, per_seed)
         p_lon_list.append(w_lon + jx / (METERS_PER_DEG_LAT * cos_lat))
         p_lat_list.append(w_lat + jy / METERS_PER_DEG_LAT)
 
+        base_ep = sp["dt_utc"].timestamp()
+        if direction == -1 and cfg.beaching_window_h > 0:
+            # Distribui a partida retroativa na janela [dt_avistagem - beaching_window_h, dt_avistagem]
+            offsets_sec = rng.uniform(0.0, float(cfg.beaching_window_h) * 3600.0, per_seed)
+            rel_ep = np.maximum(base_ep - offsets_sec, end_epoch_guard + 3600.0)
+        else:
+            rel_ep = np.full(per_seed, base_ep, dtype=float)
+
+        p_rel_list.append(rel_ep)
+        p_grp_list.append(np.full(per_seed, g_idx, dtype=int))
+
     p_lat = np.concatenate(p_lat_list)
     p_lon = np.concatenate(p_lon_list)
+    p_rel_epoch = np.concatenate(p_rel_list)
+    p_group = np.concatenate(p_grp_list)
     p_status = np.zeros(len(p_lat), dtype=int)
 
     dt_h = float(cfg.dt_hours)
     dt_s = dt_h * 3600.0
-    n_steps = max(1, int(round(duration_hours / dt_h)))
+    span_h = abs((master_end_dt - master_start_dt).total_seconds()) / 3600.0
+    n_steps = max(1, int(math.ceil(span_h / dt_h)))
 
-    corridor_lons: List[np.ndarray] = [p_lon.copy()]
-    corridor_lats: List[np.ndarray] = [p_lat.copy()]
-    centroid_track: List[List[float]] = [[float(np.mean(p_lat)), float(np.mean(p_lon))]]
+    corridor_lons: List[np.ndarray] = []
+    corridor_lats: List[np.ndarray] = []
+    centroid_track: List[List[float]] = []
     daily_frames: List[Dict[str, Any]] = []
     beached_records: List[Dict[str, Any]] = []
+    cloud_history: List[Dict[str, Any]] = []
 
     cloud_stride = max(1, int(round(3.0 / dt_h)))
-    cloud_history: List[Dict[str, Any]] = [
-        {
-            "dt_utc": start_dt_utc,
-            "lats": p_lat.astype(np.float32).copy(),
-            "lons": p_lon.astype(np.float32).copy(),
-            "centroid": (float(np.mean(p_lat)), float(np.mean(p_lon))),
-        }
-    ]
-
     sample_stride = max(1, int(round(6.0 / dt_h)))
+    daily_stride = max(1, int(round(24.0 / dt_h)))
+
+    # Referência inicial de separação entre praias (para avaliar convergência no regressivo)
+    init_spread_km = 0.0
+    if n_seeds >= 2:
+        for a in range(n_seeds):
+            for b in range(a + 1, n_seeds):
+                d_ab = _haversine_km(seed_points[a]["lat"], seed_points[a]["lon"], seed_points[b]["lat"], seed_points[b]["lon"])
+                if d_ab > init_spread_km:
+                    init_spread_km = d_ab
+
+    best_conv: Optional[Dict[str, Any]] = None
 
     for step in range(1, n_steps + 1):
-        cur_dt_mid = start_dt_utc + timedelta(hours=direction * (step - 0.5) * dt_h)
-        cur_dt_step = start_dt_utc + timedelta(hours=direction * step * dt_h)
-        active = p_status == 0
+        cur_dt_mid = master_start_dt + timedelta(hours=direction * (step - 0.5) * dt_h)
+        cur_dt_step = master_start_dt + timedelta(hours=direction * step * dt_h)
+        mid_ep = cur_dt_mid.timestamp()
+        step_ep = cur_dt_step.timestamp()
+
+        released_mid = (p_rel_epoch >= mid_ep) if direction == -1 else (p_rel_epoch <= mid_ep)
+        active = (p_status == 0) & released_mid
         n_act = int(np.sum(active))
-        if n_act == 0:
-            break
 
-        u_w, v_w, u_c, v_c, wv = interpolate_grid_uv(grid, p_lat[active], p_lon[active], cur_dt_mid)
+        if n_act > 0:
+            u_w, v_w, u_c, v_c, wv = interpolate_grid_uv(grid, p_lat[active], p_lon[active], cur_dt_mid)
 
-        u_adv = direction * (u_c + cfg.wind_drift_factor * u_w)
-        v_adv = direction * (v_c + cfg.wind_drift_factor * v_w)
+            u_adv = direction * (u_c + cfg.wind_drift_factor * u_w)
+            v_adv = direction * (v_c + cfg.wind_drift_factor * v_w)
 
-        wave_boost = 1.0 + 0.25 * np.maximum(0.0, wv)
-        sigma_m = np.sqrt(2.0 * cfg.diffusivity_m2_s * wave_boost * dt_s)
+            wave_boost = 1.0 + 0.25 * np.maximum(0.0, wv)
+            sigma_m = np.sqrt(2.0 * cfg.diffusivity_m2_s * wave_boost * dt_s)
 
-        dx_m = u_adv * dt_s + rng.normal(0.0, sigma_m, n_act)
-        dy_m = v_adv * dt_s + rng.normal(0.0, sigma_m, n_act)
+            dx_m = u_adv * dt_s + rng.normal(0.0, sigma_m, n_act)
+            dy_m = v_adv * dt_s + rng.normal(0.0, sigma_m, n_act)
 
-        cos_lat = np.clip(np.cos(np.radians(p_lat[active])), 0.15, 1.0)
-        cand_lon = p_lon[active] + dx_m / (METERS_PER_DEG_LAT * cos_lat)
-        cand_lat = p_lat[active] + dy_m / METERS_PER_DEG_LAT
+            cos_lat = np.clip(np.cos(np.radians(p_lat[active])), 0.15, 1.0)
+            cand_lon = p_lon[active] + dx_m / (METERS_PER_DEG_LAT * cos_lat)
+            cand_lat = p_lat[active] + dy_m / METERS_PER_DEG_LAT
 
-        new_status = np.zeros(n_act, dtype=int)
-        if land_mask is not None:
-            for idx_i in range(n_act):
-                if land_mask.contains(Point(float(cand_lon[idx_i]), float(cand_lat[idx_i]))):
-                    if direction == 1:
-                        new_status[idx_i] = 1
-                        cand_lon[idx_i] = p_lon[active][idx_i]
-                        cand_lat[idx_i] = p_lat[active][idx_i]
-                        beached_records.append(
-                            {
-                                "lat": round(float(cand_lat[idx_i]), 5),
-                                "lon": round(float(cand_lon[idx_i]), 5),
-                                "dt_utc": cur_dt_step.strftime("%d/%m/%Y %H:%M UTC"),
-                                "hora_rel": round(step * dt_h, 1),
-                            }
-                        )
-                    else:
-                        alt1_lon, alt1_lat = p_lon[active][idx_i], cand_lat[idx_i]
-                        alt2_lon, alt2_lat = cand_lon[idx_i], p_lat[active][idx_i]
-                        if not land_mask.contains(Point(float(alt1_lon), float(alt1_lat))):
-                            cand_lon[idx_i], cand_lat[idx_i] = alt1_lon, alt1_lat
-                        elif not land_mask.contains(Point(float(alt2_lon), float(alt2_lat))):
-                            cand_lon[idx_i], cand_lat[idx_i] = alt2_lon, alt2_lat
+            new_status = np.zeros(n_act, dtype=int)
+            if land_mask is not None:
+                for idx_i in range(n_act):
+                    if land_mask.contains(Point(float(cand_lon[idx_i]), float(cand_lat[idx_i]))):
+                        if direction == 1:
+                            new_status[idx_i] = 1
+                            cand_lon[idx_i] = p_lon[active][idx_i]
+                            cand_lat[idx_i] = p_lat[active][idx_i]
+                            beached_records.append(
+                                {
+                                    "lat": round(float(cand_lat[idx_i]), 5),
+                                    "lon": round(float(cand_lon[idx_i]), 5),
+                                    "dt_utc": cur_dt_step.strftime("%d/%m/%Y %H:%M UTC"),
+                                    "hora_rel": round(step * dt_h, 1),
+                                }
+                            )
                         else:
-                            cand_lon[idx_i], cand_lat[idx_i] = p_lon[active][idx_i], p_lat[active][idx_i]
+                            alt1_lon, alt1_lat = p_lon[active][idx_i], cand_lat[idx_i]
+                            alt2_lon, alt2_lat = cand_lon[idx_i], p_lat[active][idx_i]
+                            if not land_mask.contains(Point(float(alt1_lon), float(alt1_lat))):
+                                cand_lon[idx_i], cand_lat[idx_i] = alt1_lon, alt1_lat
+                            elif not land_mask.contains(Point(float(alt2_lon), float(alt2_lat))):
+                                cand_lon[idx_i], cand_lat[idx_i] = alt2_lon, alt2_lat
+                            else:
+                                cand_lon[idx_i], cand_lat[idx_i] = p_lon[active][idx_i], p_lat[active][idx_i]
 
-        p_lon[active] = cand_lon
-        p_lat[active] = cand_lat
-        p_status[active] = new_status
+            p_lon[active] = cand_lon
+            p_lat[active] = cand_lat
+            p_status[active] = new_status
 
-        if step % cloud_stride == 0 or step == n_steps:
-            alive = p_status == 0
-            if np.any(alive):
-                cloud_history.append(
-                    {
-                        "dt_utc": cur_dt_step,
-                        "lats": p_lat[alive].astype(np.float32).copy(),
-                        "lons": p_lon[alive].astype(np.float32).copy(),
-                        "centroid": (float(np.mean(p_lat[alive])), float(np.mean(p_lon[alive]))),
-                    }
-                )
+        released_step = (p_rel_epoch >= step_ep) if direction == -1 else (p_rel_epoch <= step_ep)
+        alive_rel = (p_status == 0) & released_step
 
-        if step % sample_stride == 0 or step == n_steps:
-            alive = p_status == 0
-            if np.any(alive):
-                corridor_lons.append(p_lon[alive].copy())
-                corridor_lats.append(p_lat[alive].copy())
-                centroid_track.append([float(np.mean(p_lat[alive])), float(np.mean(p_lon[alive]))])
+        if (step % cloud_stride == 0 or step == n_steps) and np.any(alive_rel):
+            c_lat = float(np.mean(p_lat[alive_rel]))
+            c_lon = float(np.mean(p_lon[alive_rel]))
+            cloud_history.append(
+                {
+                    "dt_utc": cur_dt_step,
+                    "lats": p_lat[alive_rel].astype(np.float32).copy(),
+                    "lons": p_lon[alive_rel].astype(np.float32).copy(),
+                    "centroid": (c_lat, c_lon),
+                }
+            )
+            # Checa convergência entre múltiplos pontos no modo regressivo
+            if direction == -1 and n_seeds >= 2:
+                spread_res = _group_spread_km(p_lat, p_lon, p_group, alive_rel, n_seeds)
+                if spread_res is not None:
+                    sp_km, sp_cent = spread_res
+                    if best_conv is None or sp_km < best_conv["spread_km"]:
+                        best_conv = {
+                            "dt_utc": cur_dt_step,
+                            "spread_km": round(sp_km, 1),
+                            "centroid": sp_cent,
+                            "lats": p_lat[alive_rel].copy(),
+                            "lons": p_lon[alive_rel].copy(),
+                        }
 
-        if step % int(round(24.0 / dt_h)) == 0 or step == n_steps:
-            alive = p_status == 0
-            beached_n = int(np.sum(p_status == 1))
+        if (step % sample_stride == 0 or step == n_steps) and np.any(alive_rel):
+            corridor_lons.append(p_lon[alive_rel].copy())
+            corridor_lats.append(p_lat[alive_rel].copy())
+            centroid_track.append([float(np.mean(p_lat[alive_rel])), float(np.mean(p_lon[alive_rel]))])
+
+        if (step % daily_stride == 0 or step == n_steps) and np.any(released_step):
+            beached_n = int(np.sum((p_status == 1) & released_step))
+            n_rel = max(1, int(np.sum(released_step)))
             daily_frames.append(
                 {
                     "passo_h": round(direction * step * dt_h, 1),
                     "dt_utc": cur_dt_step.strftime("%d/%m/%Y %H:%M UTC"),
-                    "lat_centro": round(float(np.mean(p_lat[alive])) if np.any(alive) else float(np.mean(p_lat)), 5),
-                    "lon_centro": round(float(np.mean(p_lon[alive])) if np.any(alive) else float(np.mean(p_lon)), 5),
-                    "pct_no_mar": round(100.0 * float(np.sum(alive)) / len(p_status), 1),
-                    "pct_encalhado": round(100.0 * beached_n / len(p_status), 1),
+                    "lat_centro": round(float(np.mean(p_lat[alive_rel])) if np.any(alive_rel) else float(np.mean(p_lat[released_step])), 5),
+                    "lon_centro": round(float(np.mean(p_lon[alive_rel])) if np.any(alive_rel) else float(np.mean(p_lon[released_step])), 5),
+                    "pct_no_mar": round(100.0 * float(np.sum(alive_rel)) / n_rel, 1),
+                    "pct_encalhado": round(100.0 * beached_n / n_rel, 1),
                 }
             )
+
+    if not corridor_lons:
+        corridor_lons = [p_lon.copy()]
+        corridor_lats = [p_lat.copy()]
 
     all_lons = np.concatenate(corridor_lons)
     all_lats = np.concatenate(corridor_lats)
     corridor_gj = _build_corridor_geojson(all_lons, all_lats, buffer_km=5.5, land_geom=land_geom)
 
-    end_dt = start_dt_utc + timedelta(hours=direction * n_steps * dt_h)
+    # Determina origem/fim: se regressivo com 2+ pontos e houve convergência, usa o ponto de convergência
     final_mask = (p_status == 0) if np.any(p_status == 0) else np.ones(len(p_lat), dtype=bool)
-    end_lat = round(float(np.mean(p_lat[final_mask])), 6)
-    end_lon = round(float(np.mean(p_lon[final_mask])), 6)
-    end_envelope = _build_corridor_geojson(p_lon[final_mask], p_lat[final_mask], buffer_km=6.5, land_geom=land_geom)
+    end_dt_out = master_start_dt + timedelta(hours=direction * n_steps * dt_h)
+    origin_method = "Centróide no horizonte regressivo"
+    convergence_spread_km = None
+
+    if direction == -1 and n_seeds >= 2 and best_conv is not None:
+        convergence_spread_km = best_conv["spread_km"]
+        if init_spread_km > 1.0 and best_conv["spread_km"] < init_spread_km * 0.85:
+            end_lat, end_lon = best_conv["centroid"]
+            end_dt_out = best_conv["dt_utc"]
+            end_envelope = _build_corridor_geojson(best_conv["lons"], best_conv["lats"], buffer_km=6.5, land_geom=land_geom)
+            origin_method = f"Convergência entre {n_seeds} pontos (dispersão {best_conv['spread_km']:.0f} km vs. {init_spread_km:.0f} km iniciais)"
+        else:
+            end_lat = round(float(np.mean(p_lat[final_mask])), 6)
+            end_lon = round(float(np.mean(p_lon[final_mask])), 6)
+            end_envelope = _build_corridor_geojson(p_lon[final_mask], p_lat[final_mask], buffer_km=6.5, land_geom=land_geom)
+            origin_method = (
+                f"Sem convergência clara entre os {n_seeds} pontos (dispersão mín. {best_conv['spread_km']:.0f} km) "
+                "— avalie rodar praias separadamente ou ajustar arraste eólico"
+            )
+    else:
+        end_lat = round(float(np.mean(p_lat[final_mask])), 6)
+        end_lon = round(float(np.mean(p_lon[final_mask])), 6)
+        end_envelope = _build_corridor_geojson(p_lon[final_mask], p_lat[final_mask], buffer_km=6.5, land_geom=land_geom)
 
     return {
         "direction": direction,
-        "start_dt_utc": start_dt_utc,
-        "end_dt_utc": end_dt,
+        "start_dt_utc": master_start_dt,
+        "end_dt_utc": end_dt_out,
         "corridor_geojson": corridor_gj,
         "end_envelope_geojson": end_envelope,
         "end_centroid": (end_lat, end_lon),
+        "origin_method": origin_method,
+        "convergence_spread_km": convergence_spread_km,
         "centroid_track": [[round(p[0], 5), round(p[1], 5)] for p in centroid_track],
         "cloud_history": cloud_history,
         "all_lons": all_lons,
@@ -677,24 +989,51 @@ def _run_lagrangian_leg(
 
 def run_regional_analysis(
     cfg: RegionalConfig,
-    seed_points: List[Tuple[float, float]],
+    seed_points: List[SeedInput],
     land_geojson: Optional[Dict[str, Any]] = None,
-    extra_forward_points: Optional[List[Tuple[float, float]]] = None,
+    extra_forward_points: Optional[List[SeedInput]] = None,
     preloaded_grid: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Orquestra a modelagem regional multi-dias em grade 2D com correntes Open-Meteo ou Copernicus Marine (CMEMS)."""
+    """
+    Orquestra a modelagem regional multi-dias em grade 2D (Open-Meteo ou CMEMS) com:
+    - data/hora individual por ponto observado;
+    - janela retroativa de incerteza de encalhe (beaching_window_h);
+    - detecção de origem por convergência entre múltiplos pontos.
+    """
     if not seed_points:
         raise ValueError("Informe ao menos um ponto de referência (origem ou toque confirmado).")
 
+    norm_seeds = _normalize_seed_points(seed_points, cfg.ref_dt_utc)
+    norm_extra = _normalize_seed_points(extra_forward_points or [], cfg.ref_dt_utc)
     land_mask, land_geom = _prepare_land(land_geojson)
 
     do_back = "Regressivo" in cfg.mode
     do_fwd = "Progressivo" in cfg.mode
 
-    start_dt = cfg.ref_dt_utc - timedelta(days=cfg.backward_days if do_back else 0)
-    end_dt = cfg.ref_dt_utc + timedelta(days=cfg.forward_days if do_fwd else 0)
+    seed_dts = [s["dt_utc"] for s in norm_seeds]
+    extra_dts = [s["dt_utc"] for s in norm_extra]
 
-    all_ref_pts = list(seed_points) + (extra_forward_points or [])
+    if do_back:
+        back_start_dt = max(seed_dts)
+        min_seed_dt = min(seed_dts)
+        target_origin_dt = cfg.ref_dt_utc - timedelta(days=cfg.backward_days)
+        min_allowed_origin = min_seed_dt - timedelta(hours=max(24.0, float(cfg.beaching_window_h) + 12.0))
+        if target_origin_dt > min_allowed_origin:
+            target_origin_dt = min_allowed_origin
+        grid_start_dt = target_origin_dt - timedelta(hours=6)
+    else:
+        back_start_dt = max(seed_dts)
+        target_origin_dt = min(seed_dts)
+        grid_start_dt = min(seed_dts + extra_dts) - timedelta(hours=6)
+
+    if do_fwd:
+        fwd_end_dt = max([cfg.ref_dt_utc] + seed_dts + extra_dts) + timedelta(days=cfg.forward_days)
+        grid_end_dt = fwd_end_dt + timedelta(hours=6)
+    else:
+        fwd_end_dt = back_start_dt
+        grid_end_dt = back_start_dt + timedelta(hours=6)
+
+    all_ref_pts = norm_seeds + norm_extra
     bbox = build_grid_bbox(all_ref_pts, pad_deg=cfg.grid_pad_deg)
 
     status_notes: List[str] = []
@@ -707,8 +1046,8 @@ def run_regional_analysis(
         if want_cmems:
             cmems_arrays, cmems_msg = fetch_cmems_currents_grid(
                 bbox=bbox,
-                start_dt_utc=start_dt,
-                end_dt_utc=end_dt,
+                start_dt_utc=grid_start_dt,
+                end_dt_utc=grid_end_dt,
                 username=cfg.cmems_username or "",
                 password=cfg.cmems_password or "",
             )
@@ -717,8 +1056,8 @@ def run_regional_analysis(
 
         grid, met_msg = fetch_open_meteo_2d_grid(
             bbox=bbox,
-            start_dt_utc=start_dt,
-            end_dt_utc=end_dt,
+            start_dt_utc=grid_start_dt,
+            end_dt_utc=grid_end_dt,
             grid_size=cfg.grid_size,
             wind_deflection_deg=cfg.wind_deflection_deg,
             fetch_marine_currents=(cmems_arrays is None),
@@ -737,10 +1076,10 @@ def run_regional_analysis(
 
     if do_back:
         back_res = _run_lagrangian_leg(
-            seed_points=seed_points,
+            seed_points=norm_seeds,
             grid=grid,
-            start_dt_utc=cfg.ref_dt_utc,
-            duration_hours=cfg.backward_days * 24,
+            master_start_dt=back_start_dt,
+            master_end_dt=target_origin_dt,
             direction=-1,
             cfg=cfg,
             land_mask=land_mask,
@@ -752,6 +1091,8 @@ def run_regional_analysis(
             "lon": back_res["end_centroid"][1],
             "dt_utc": back_res["end_dt_utc"],
             "dt_label": back_res["end_dt_utc"].strftime("%d/%m/%Y %H:%M UTC"),
+            "method": back_res["origin_method"],
+            "convergence_spread_km": back_res["convergence_spread_km"],
             "copernicus_browser_url": build_copernicus_browser_url(
                 back_res["end_centroid"][0], back_res["end_centroid"][1], back_res["end_dt_utc"]
             ),
@@ -759,21 +1100,25 @@ def run_regional_analysis(
 
     if do_fwd:
         if do_back and estimated_origin is not None:
-            fwd_seeds = [(estimated_origin["lat"], estimated_origin["lon"])]
-            if extra_forward_points:
-                fwd_seeds.extend(extra_forward_points)
-            fwd_start = estimated_origin["dt_utc"]
-            fwd_duration_h = (cfg.backward_days + cfg.forward_days) * 24
+            fwd_seeds = [
+                {
+                    "lat": estimated_origin["lat"],
+                    "lon": estimated_origin["lon"],
+                    "dt_utc": estimated_origin["dt_utc"],
+                    "label": "Origem Estimada",
+                }
+            ]
+            if norm_extra:
+                fwd_seeds.extend(norm_extra)
         else:
-            fwd_seeds = list(seed_points) + (extra_forward_points or [])
-            fwd_start = cfg.ref_dt_utc
-            fwd_duration_h = cfg.forward_days * 24
+            fwd_seeds = list(norm_seeds) + list(norm_extra)
 
+        fwd_start_dt = min(s["dt_utc"] for s in fwd_seeds)
         fwd_res = _run_lagrangian_leg(
             seed_points=fwd_seeds,
             grid=grid,
-            start_dt_utc=fwd_start,
-            duration_hours=fwd_duration_h,
+            master_start_dt=fwd_start_dt,
+            master_end_dt=fwd_end_dt,
             direction=+1,
             cfg=cfg,
             land_mask=land_mask,
@@ -793,11 +1138,28 @@ def run_regional_analysis(
             alert_buffer_km=cfg.alert_buffer_km,
         )
 
+    # Bounding box justo da trajetória para a busca de passagens Sentinel-1
+    search_lats = [s["lat"] for s in all_ref_pts]
+    search_lons = [s["lon"] for s in all_ref_pts]
+    for leg in (back_res, fwd_res):
+        if leg and len(leg.get("all_lats", [])) > 0:
+            search_lats.extend([float(np.min(leg["all_lats"])), float(np.max(leg["all_lats"]))])
+            search_lons.extend([float(np.min(leg["all_lons"])), float(np.max(leg["all_lons"]))])
+    corridor_bbox = (
+        round(min(search_lats) - 0.35, 4),
+        round(max(search_lats) + 0.35, 4),
+        round(min(search_lons) - 0.35, 4),
+        round(max(search_lons) + 0.35, 4),
+    )
+
     return {
         "mode": cfg.mode,
         "ref_dt_utc": cfg.ref_dt_utc,
+        "beaching_window_h": cfg.beaching_window_h,
+        "wind_drift_pct": round(cfg.wind_drift_factor * 100.0, 2),
         "grid_info": {
             "bbox": grid["bbox"],
+            "corridor_bbox": corridor_bbox,
             "n_nodes": grid["n_nodes"],
             "curr_n_nodes": grid.get("curr_n_nodes", grid["n_nodes"]),
             "curr_source": grid.get("curr_source", "Open-Meteo Marine"),
@@ -805,7 +1167,8 @@ def run_regional_analysis(
             "has_currents": grid["has_currents"],
             "warning": " ".join(status_notes),
         },
-        "seed_points": seed_points,
+        "seed_points": [(s["lat"], s["lon"]) for s in norm_seeds],
+        "seed_points_detailed": norm_seeds,
         "backward": back_res,
         "forward": fwd_res,
         "estimated_origin": estimated_origin,
@@ -819,8 +1182,9 @@ def regional_to_geojson_bytes(
     observations_df: Optional[pd.DataFrame] = None,
     ais_match: Optional[Dict[str, Any]] = None,
     top_ais: int = 5,
+    s1_passes: Optional[List[Dict[str, Any]]] = None,
 ) -> bytes:
-    """Exporta corredores, envelope de origem, costa em alerta, observações e trilhas AIS suspeitas em GeoJSON."""
+    """Exporta corredores, envelope de origem, costa em alerta, observações, trilhas AIS e footprints Sentinel-1."""
     features: List[Dict[str, Any]] = []
 
     if reg_result.get("backward") and reg_result["backward"].get("corridor_geojson"):
@@ -831,6 +1195,7 @@ def regional_to_geojson_bytes(
                     "camada": "1ª Modelagem Regressiva (Corredor)",
                     "inicio_utc": reg_result["backward"]["start_dt_utc"].isoformat(),
                     "fim_utc": reg_result["backward"]["end_dt_utc"].isoformat(),
+                    "janela_encalhe_h": reg_result.get("beaching_window_h", 0),
                 },
                 "geometry": reg_result["backward"]["corridor_geojson"],
             }
@@ -842,6 +1207,7 @@ def regional_to_geojson_bytes(
                 "properties": {
                     "camada": "Envelope Provável de Origem",
                     "dt_utc": reg_result["backward"]["end_dt_utc"].isoformat(),
+                    "metodo": reg_result["backward"].get("origin_method", ""),
                 },
                 "geometry": reg_result["backward"]["end_envelope_geojson"],
             }
@@ -854,6 +1220,7 @@ def regional_to_geojson_bytes(
                 "properties": {
                     "camada": "Centroide de Origem Estimada",
                     "dt_utc": eo["dt_label"],
+                    "metodo": eo.get("method", ""),
                     "lat": eo["lat"],
                     "lon": eo["lon"],
                 },
@@ -932,6 +1299,23 @@ def regional_to_geojson_bytes(
                 }
             )
 
+    for sp in (s1_passes or [])[:10]:
+        if sp.get("footprint_geojson"):
+            features.append(
+                {
+                    "type": "Feature",
+                    "properties": {
+                        "camada": "Passagem Sentinel-1 (IW_GRD)",
+                        "satelite": sp["satelite"],
+                        "dt_utc": sp["dt_label"],
+                        "polarizacao": sp["polarizacao"],
+                        "nome_cena": sp["nome"],
+                        "browser_url": sp["browser_url"],
+                    },
+                    "geometry": sp["footprint_geojson"],
+                }
+            )
+
     return json.dumps({"type": "FeatureCollection", "features": features}, ensure_ascii=False, indent=2).encode("utf-8")
 
 
@@ -945,7 +1329,6 @@ def render_situational_map_png(
     top_ais: int = 5,
     dpi: int = 180,
 ) -> Tuple[bytes, str]:
-    """Gera Mapa Situacional em alta definição no padrão IBAMA (com trilhas AIS suspeitas se disponíveis)."""
     obs_rows = _clean_observations(observations_df)
     mxs: List[float] = []
     mys: List[float] = []
@@ -1074,7 +1457,6 @@ def build_situational_pdf_bytes(
     ais_match: Optional[Dict[str, Any]] = None,
     top_ais: int = 5,
 ) -> bytes:
-    """Monta Mapa Situacional executivo em PDF (A4 Paisagem) incluindo fonte de correntes e top suspeitos AIS."""
     png_bytes, scale_str = render_situational_map_png(
         reg_result, title=title, basemap=basemap,
         land_geojson=land_geojson, observations_df=observations_df,
@@ -1095,7 +1477,13 @@ def build_situational_pdf_bytes(
     pdf.set_font(font_family, "", 8.0)
     pdf.set_text_color(203, 213, 225)
     pdf.set_xy(10, 9.8)
-    pdf.cell(205, 5, t(f"SimDeriva — Triagem Regional 2D  |  Correntes: {ginfo.get('curr_source', 'Open-Meteo')}"))
+    pdf.cell(
+        205, 5,
+        t(
+            f"SimDeriva 2D  |  Correntes: {ginfo.get('curr_source', 'Open-Meteo')}  |  "
+            f"Vento: {reg_result.get('wind_drift_pct', 0.5):.1f}%  |  Janela encalhe: {reg_result.get('beaching_window_h', 0):.0f}h"
+        ),
+    )
 
     pdf.set_fill_color(2, 132, 199)
     pdf.rect(218, 2.8, 69, 12.4, style="F")
@@ -1174,11 +1562,11 @@ def build_situational_pdf_bytes(
             )
         note = "  •  ".join(top_items)
     else:
-        pdf.cell(272, 4.0, t("NOTA OPERACIONAL — TRIAGEM RÁPIDA PARA OS NUPAEMS:"))
+        pdf.cell(272, 4.0, t("MÉTODO DE ORIGEM E NOTA OPERACIONAL:"))
+        m_txt = f"Origem: {eo['method']}. " if eo and eo.get("method") else ""
         note = (
-            "Modelagem lagrangiana 2D expedita para apoio imediato ao planejamento de campo, sobrevoos e alerta preventivo de praias. "
-            "Para cruzamento oficial de tráfego marítimo (AIS/SISTRAM/LRIT), encaminhe o Envelope de Origem Estimada (GeoJSON) "
-            "à Autoridade Marítima (CISMAR/Capitania) e ao CENSIPAM."
+            f"{m_txt}Modelagem lagrangiana 2D expedita para apoio imediato ao planejamento de campo, sobrevoos e alerta "
+            "preventivo de praias. Para cruzamento oficial AIS/SISTRAM/LRIT, encaminhe o GeoJSON à Autoridade Marítima e CENSIPAM."
         )
     pdf.set_font(font_family, "", 7.1)
     pdf.set_text_color(30, 41, 59)
