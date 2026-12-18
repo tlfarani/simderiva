@@ -26,6 +26,9 @@ TILE_SIZE = 256
 MAP_ASPECT = 2.0        # Quadro do mapa 2:1 (ex.: 270 mm x 135 mm em A4 paisagem)
 PAPER_MAP_W_M = 0.270   # Largura física do mapa no PDF A4 paisagem (metros)
 
+OBS_TOUCH = "Toque Confirmado (IBAMA)"
+OBS_SAR = "Feição Suspeita (Sentinel-1)"
+
 TILE_URLS = {
     "Satélite (Esri)": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     "Mapa Base (OSM)": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
@@ -33,7 +36,6 @@ TILE_URLS = {
 
 HEADERS = {"User-Agent": "SimDeriva-IBAMA/1.0 (https://github.com/tlfarani/simderiva)"}
 
-# Cache em memória de tiles baixados na sessão
 _TILE_CACHE: Dict[Tuple[str, int, int, int], Optional[Image.Image]] = {}
 
 
@@ -47,11 +49,10 @@ class ReportOptions:
     framing_mode: str = "Visão Geral Fixa"  # "Visão Geral Fixa" | "Zoom Tático" | "Mapa Duplo"
     basemap: str = "Satélite (Esri)"        # "Satélite (Esri)" | "Mapa Base (OSM)" | "Sem Mapa Base (Vetor)"
     dpi: int = 180
+    plan_label: str = "Poligonal do Plano"
+    poligonal_style: str = "paposs_anexos"  # "paposs_anexos" | "generic"
 
 
-# =============================================================================
-# PROJEÇÃO WEB MERCATOR (EPSG:3857) E FORMATAÇÃO DE TEMPO
-# =============================================================================
 def _lon_to_mx(lon: float) -> float:
     return float(lon) * ORIGIN_SHIFT / 180.0
 
@@ -85,8 +86,32 @@ def format_file_stamp(t0_dt: Optional[datetime], h_int: int) -> str:
     return f"T+{h_int:02d}h_{dt.strftime('%Y%m%d_%Hh%M')}"
 
 
+def _clean_observations(observations_df: Optional[pd.DataFrame]) -> List[Dict[str, Any]]:
+    if observations_df is None or len(observations_df) == 0:
+        return []
+    rows: List[Dict[str, Any]] = []
+    for _, r in observations_df.iterrows():
+        try:
+            lat = float(r.get("lat"))
+            lon = float(r.get("lon"))
+            if math.isnan(lat) or math.isnan(lon):
+                continue
+        except (TypeError, ValueError):
+            continue
+        rows.append(
+            {
+                "tipo": str(r.get("tipo") or OBS_TOUCH).strip(),
+                "local": str(r.get("local") or "").strip(),
+                "lat": lat,
+                "lon": lon,
+                "data_hora": str(r.get("data_hora") or "").strip(),
+                "observacao": str(r.get("observacao") or "").strip(),
+            }
+        )
+    return rows
+
+
 def _reached_areas_up_to(etas: List[Dict[str, Any]], h_int: int, t0_dt: Optional[datetime]) -> List[Dict[str, Any]]:
-    """Retorna somente áreas atingidas até o instante h_int (evita vazar eventos futuros)."""
     reached = []
     for item in etas or []:
         raw_eta = item.get("ETA (T+h)")
@@ -109,9 +134,6 @@ def _reached_areas_up_to(etas: List[Dict[str, Any]], h_int: int, t0_dt: Optional
     return reached
 
 
-# =============================================================================
-# ENQUADRAMENTO (VISÃO GERAL FIXA / ZOOM TÁTICO) E TILES
-# =============================================================================
 def _coords_from_geojson_geom(geom: Optional[Dict[str, Any]]) -> List[Tuple[float, float]]:
     if not geom:
         return []
@@ -163,8 +185,8 @@ def compute_overview_bounds(
     result: Dict[str, Any],
     origin_lat: float,
     origin_lon: float,
+    observations_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[float, float, float, float]:
-    """Calcula um recorte fixo único contendo toda a evolução da simulação."""
     mxs = [_lon_to_mx(origin_lon)]
     mys = [_lat_to_my(origin_lat)]
 
@@ -181,6 +203,10 @@ def compute_overview_bounds(
             mxs.append(_lon_to_mx(lon))
             mys.append(_lat_to_my(lat))
 
+    for obs in _clean_observations(observations_df):
+        mxs.append(_lon_to_mx(obs["lon"]))
+        mys.append(_lat_to_my(obs["lat"]))
+
     return _fit_bounds_to_aspect(
         min(mxs), max(mxs), min(mys), max(mys),
         aspect=MAP_ASPECT, min_ground_w_m=6000.0, pad_frac=0.16,
@@ -193,7 +219,6 @@ def compute_tactical_bounds(
     origin_lon: float,
     overview_bounds: Tuple[float, float, float, float],
 ) -> Tuple[float, float, float, float]:
-    """Calcula recorte dinâmico focado na frente ativa da mancha e nos pontos de encalhe daquela hora."""
     mxs: List[float] = []
     mys: List[float] = []
 
@@ -238,7 +263,7 @@ def _tile_bounds_mercator(x: int, y: int, z: int) -> Tuple[float, float, float, 
 def _choose_zoom(mx_min: float, mx_max: float, target_tiles_x: float = 5.0) -> int:
     span_m = max(100.0, mx_max - mx_min)
     z = int(round(math.log2((2.0 * ORIGIN_SHIFT * target_tiles_x) / span_m)))
-    return max(7, min(15, z))
+    return max(4, min(15, z))
 
 
 def _fetch_single_tile(provider: str, z: int, x: int, y: int) -> Optional[Image.Image]:
@@ -277,8 +302,7 @@ def _get_basemap_image(
     x0, y0 = _deg2num(lat_max, lon_min, z)
     x1, y1 = _deg2num(lat_min, lon_max, z)
 
-    # Limita a grade máxima a 36 tiles para manter memória e tempo enxutos no Streamlit Cloud
-    while (x1 - x0 + 1) * (y1 - y0 + 1) > 36 and z > 7:
+    while (x1 - x0 + 1) * (y1 - y0 + 1) > 36 and z > 4:
         z -= 1
         x0, y0 = _deg2num(lat_max, lon_min, z)
         x1, y1 = _deg2num(lat_min, lon_max, z)
@@ -306,9 +330,6 @@ def _get_basemap_image(
     return np.asarray(canvas), [tl_mx_min, br_mx_max, br_my_min, tl_my_max]
 
 
-# =============================================================================
-# DESENHO DE GEOMETRIAS E CARTOGRAFIA (MATPLOTLIB)
-# =============================================================================
 def _plot_shapely_geom(ax, geom, facecolor="none", edgecolor="#111827", linewidth=1.0, alpha=1.0, linestyle="-", zorder=3):
     if geom is None or geom.is_empty:
         return
@@ -369,10 +390,28 @@ def _plot_geojson_fc(ax, fc: Optional[Dict[str, Any]], **kwargs):
             continue
 
 
-def _plot_paposs_layers_mpl(ax, paposs_geojson: Optional[Dict[str, Any]], is_inset: bool = False):
-    if not paposs_geojson:
+def _plot_poligonal_layers_mpl(
+    ax,
+    poligonal_geojson: Optional[Dict[str, Any]],
+    poligonal_style: str = "paposs_anexos",
+    is_inset: bool = False,
+):
+    if not poligonal_geojson:
         return
-    for feat in paposs_geojson.get("features", []):
+    if poligonal_style != "paposs_anexos":
+        _plot_geojson_fc(
+            ax,
+            poligonal_geojson,
+            facecolor="none",
+            edgecolor="#DC2626",
+            linewidth=1.4 if not is_inset else 0.7,
+            linestyle="--",
+            alpha=0.9,
+            zorder=4,
+        )
+        return
+
+    for feat in poligonal_geojson.get("features", []):
         raw_g = feat.get("geometry")
         if not raw_g:
             continue
@@ -396,18 +435,52 @@ def _plot_paposs_layers_mpl(ax, paposs_geojson: Optional[Dict[str, Any]], is_ins
                 _plot_shapely_geom(ax, g, facecolor="#F59E0B", edgecolor="#B45309", linewidth=1.0, alpha=0.55, zorder=4)
 
 
+def _plot_observations_mpl(ax, obs_rows: List[Dict[str, Any]], is_inset: bool = False):
+    """Desenha Toques Confirmados (losango vermelho) e Feições Sentinel-1 (estrela vermelha)."""
+    if not obs_rows:
+        return
+    touches = [r for r in obs_rows if "Sentinel" not in r["tipo"] and "SAR" not in r["tipo"]]
+    sars = [r for r in obs_rows if "Sentinel" in r["tipo"] or "SAR" in r["tipo"]]
+
+    if touches:
+        tx = [_lon_to_mx(r["lon"]) for r in touches]
+        ty = [_lat_to_my(r["lat"]) for r in touches]
+        ax.scatter(
+            tx, ty,
+            marker="d",
+            s=85 if not is_inset else 18,
+            color="#DC2626",
+            edgecolors="#111827",
+            linewidths=0.9 if not is_inset else 0.4,
+            zorder=10,
+        )
+    if sars:
+        sx = [_lon_to_mx(r["lon"]) for r in sars]
+        sy = [_lat_to_my(r["lat"]) for r in sars]
+        ax.scatter(
+            sx, sy,
+            marker="*",
+            s=145 if not is_inset else 28,
+            color="#EF4444",
+            edgecolors="#111827",
+            linewidths=0.8 if not is_inset else 0.4,
+            zorder=11,
+        )
+
+
 def _draw_scale_bar_and_north(ax, bounds: Tuple[float, float, float, float]) -> Tuple[str, float]:
     mx_min, mx_max, my_min, my_max = bounds
     lat_c = _my_to_lat(0.5 * (my_min + my_max))
     cos_lat = max(math.cos(math.radians(lat_c)), 0.15)
 
     ground_w_m = (mx_max - mx_min) * cos_lat
-    scale_denom = int(round(ground_w_m / PAPER_MAP_W_M / 500.0) * 500)
+    step_round = 5000.0 if ground_w_m > 80000.0 else 500.0
+    scale_denom = int(round(ground_w_m / PAPER_MAP_W_M / step_round) * step_round)
     scale_denom = max(1000, scale_denom)
     scale_str = f"1:{scale_denom:,}".replace(",", ".")
 
     target_m = ground_w_m * 0.18
-    candidates = [200, 500, 1000, 2000, 3000, 5000, 10000, 20000]
+    candidates = [200, 500, 1000, 2000, 3000, 5000, 10000, 20000, 50000, 100000, 200000]
     bar_m = min(candidates, key=lambda c: abs(c - target_m))
     bar_mx = bar_m / cos_lat
     bar_label = f"{bar_m // 1000} km" if bar_m >= 1000 else f"{bar_m} m"
@@ -469,14 +542,15 @@ def _draw_scene_on_axes(
     origin_lat: float,
     origin_lon: float,
     oil_color: str,
-    basemap_provider: str,
+    options: ReportOptions,
     land_geojson: Optional[Dict[str, Any]],
     sens_geojson: Optional[Dict[str, Any]],
     paposs_geojson: Optional[Dict[str, Any]],
+    obs_rows: List[Dict[str, Any]],
     is_inset: bool = False,
 ):
     ax.set_facecolor("#12344E")
-    bm = _get_basemap_image(bounds, basemap_provider, target_tiles_x=3.0 if is_inset else 5.5)
+    bm = _get_basemap_image(bounds, options.basemap, target_tiles_x=3.0 if is_inset else 5.5)
     has_basemap = bm is not None
     if has_basemap:
         img_arr, extent = bm
@@ -498,7 +572,7 @@ def _draw_scene_on_axes(
             ax, sens_geojson, facecolor="#EF4444", edgecolor="#DC2626", linewidth=0.9, alpha=0.25, zorder=3
         )
 
-    _plot_paposs_layers_mpl(ax, paposs_geojson, is_inset=is_inset)
+    _plot_poligonal_layers_mpl(ax, paposs_geojson, poligonal_style=options.poligonal_style, is_inset=is_inset)
 
     h_int = int(snap["hora"])
     track = result.get("centroid_track", [])[: h_int + 1]
@@ -542,6 +616,8 @@ def _draw_scene_on_axes(
         zorder=9,
     )
 
+    _plot_observations_mpl(ax, obs_rows, is_inset=is_inset)
+
     ax.set_xlim(bounds[0], bounds[1])
     ax.set_ylim(bounds[2], bounds[3])
     ax.set_aspect("equal", adjustable="box")
@@ -561,10 +637,11 @@ def render_hour_map_png(
     paposs_geojson: Optional[Dict[str, Any]] = None,
     overview_bounds: Optional[Tuple[float, float, float, float]] = None,
     add_caption_bar: bool = False,
+    observations_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[bytes, Dict[str, Any]]:
-    """Renderiza o mapa de uma hora específica em PNG (2:1) e retorna (png_bytes, metadados)."""
     snap = result["snapshots"][h_int]
-    ov_bounds = overview_bounds or compute_overview_bounds(result, origin_lat, origin_lon)
+    obs_rows = _clean_observations(observations_df)
+    ov_bounds = overview_bounds or compute_overview_bounds(result, origin_lat, origin_lon, observations_df)
 
     if options.framing_mode == "Visão Geral Fixa":
         main_bounds = ov_bounds
@@ -577,7 +654,7 @@ def render_hour_map_png(
 
     _draw_scene_on_axes(
         ax, main_bounds, snap, result, origin_lat, origin_lon, oil_color,
-        options.basemap, land_geojson, sens_geojson, paposs_geojson, is_inset=False,
+        options, land_geojson, sens_geojson, paposs_geojson, obs_rows, is_inset=False,
     )
 
     scale_str, ground_w_km = _draw_scale_bar_and_north(ax, main_bounds)
@@ -585,12 +662,16 @@ def render_hour_map_png(
     handles = [
         Line2D([0], [0], marker="o", color="w", label="Origem do vazamento", markerfacecolor="#EF4444", markeredgecolor="white", markersize=7),
         Patch(facecolor=oil_color, edgecolor="#0F172A", alpha=0.72, label="Mancha flutuante"),
-        Line2D([0], [0], marker="o", color="w", label="Óleo encalhado", markerfacecolor="#DC2626", markersize=6),
+        Line2D([0], [0], marker="o", color="w", label="Óleo encalhado (sim.)", markerfacecolor="#DC2626", markersize=6),
     ]
     if sens_geojson:
         handles.append(Patch(facecolor="#EF4444", edgecolor="#DC2626", alpha=0.28, label="Áreas sensíveis (SAO)"))
     if paposs_geojson:
-        handles.append(Line2D([0], [0], color="#DC2626", lw=1.5, ls="--", label="Poligonal PAPOSS"))
+        handles.append(Line2D([0], [0], color="#DC2626", lw=1.5, ls="--", label=options.plan_label))
+    if any("Sentinel" not in r["tipo"] and "SAR" not in r["tipo"] for r in obs_rows):
+        handles.append(Line2D([0], [0], marker="d", color="w", label=OBS_TOUCH, markerfacecolor="#DC2626", markeredgecolor="#111827", markersize=7))
+    if any("Sentinel" in r["tipo"] or "SAR" in r["tipo"] for r in obs_rows):
+        handles.append(Line2D([0], [0], marker="*", color="w", label=OBS_SAR, markerfacecolor="#EF4444", markeredgecolor="#111827", markersize=9))
 
     leg = ax.legend(
         handles=handles,
@@ -599,18 +680,17 @@ def render_hour_map_png(
         facecolor="white",
         edgecolor="#334155",
         framealpha=0.88,
-        fontsize=7.5,
+        fontsize=7.3,
         borderpad=0.5,
         handlelength=1.4,
     )
     leg.set_zorder(15)
 
-    # Encarte de visão geral no modo Mapa Duplo (canto inferior direito)
     if options.framing_mode == "Mapa Duplo":
         ax_in = ax.inset_axes([0.715, 0.03, 0.27, 0.34])
         _draw_scene_on_axes(
             ax_in, ov_bounds, snap, result, origin_lat, origin_lon, oil_color,
-            options.basemap, land_geojson, None, paposs_geojson, is_inset=True,
+            options, land_geojson, None, paposs_geojson, obs_rows, is_inset=True,
         )
         rect = Rectangle(
             (main_bounds[0], main_bounds[2]),
@@ -632,7 +712,6 @@ def render_hour_map_png(
             va="top", ha="left", zorder=15,
         )
 
-    # Faixa discreta de título no PNG puro (usada no pacote de storyboard)
     if add_caption_bar:
         ts_lbl = format_hour_label(options.t0_dt, h_int)
         tag = "  [EXERCÍCIO SIMULADO]" if options.is_exercise else ""
@@ -682,12 +761,12 @@ def render_hour_map_png(
             "corrente_dir_destino": snap["corrente_dir_destino"],
         },
         "areas_atingidas_ate_hora": _reached_areas_up_to(result.get("etas", []), h_int, options.t0_dt),
+        "pontos_situacionais": len(obs_rows),
     }
     return png_bytes, meta
 
 
 def render_mass_balance_chart_png(summary_df: pd.DataFrame, t0_dt: Optional[datetime] = None) -> bytes:
-    """Gera o gráfico estático de balanço de massa para a página de síntese do Caderno Completo."""
     fig, ax = plt.subplots(figsize=(10.5, 4.0), dpi=180)
     x = summary_df["Hora (T+h)"].values
 
@@ -733,11 +812,7 @@ def render_mass_balance_chart_png(summary_df: pd.DataFrame, t0_dt: Optional[date
     return buf.getvalue()
 
 
-# =============================================================================
-# MONTAGEM DE PDF (FPDF2 — A4 PAISAGEM)
-# =============================================================================
 def _init_pdf() -> Tuple[FPDF, str, bool]:
-    """Inicializa FPDF A4 paisagem carregando DejaVuSans (UTF-8 nativo) empacotada com o matplotlib."""
     pdf = FPDF(orientation="L", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=False)
 
@@ -775,7 +850,6 @@ def _add_bulletin_page(
     t = lambda s: _txt(s, is_utf8)
     m = meta["metricas"]
 
-    # 1) Faixa de cabeçalho
     pdf.set_fill_color(15, 23, 42)
     pdf.rect(0, 0, 297, 18, style="F")
 
@@ -789,7 +863,6 @@ def _add_bulletin_page(
     pdf.set_xy(10, 9.8)
     pdf.cell(195, 5, t(f"{options.header_subtitle}  |  Produto: {options.oil_name}"))
 
-    # Selo temporal à direita
     pdf.set_fill_color(2, 132, 199)
     pdf.rect(210, 2.8, 77, 12.4, style="F")
     pdf.set_text_color(255, 255, 255)
@@ -810,7 +883,6 @@ def _add_bulletin_page(
         pdf.cell(297, 4, t("EXERCÍCIO SIMULADO — DOCUMENTO DE TREINAMENTO — NÃO É EMERGÊNCIA REAL"), align="C")
         top_map_y = 25.0
 
-    # 2) Mapa principal em alta resolução (proporção 2:1)
     map_x, map_w, map_h = 13.5, 270.0, 135.0
     if options.is_exercise:
         map_h = 130.0
@@ -822,7 +894,6 @@ def _add_bulletin_page(
     pdf.set_line_width(0.3)
     pdf.rect(map_x, top_map_y, map_w, map_h, style="D")
 
-    # 3) Cards de indicadores
     cards_y = top_map_y + map_h + 2.5
     cards = [
         ("ÁREA DA MANCHA", f"{m['area_km2']:.3f} km²", f"{m['area_ha']:.1f} ha"),
@@ -859,7 +930,6 @@ def _add_bulletin_page(
         pdf.set_xy(cx + 2, cards_y + 11.2)
         pdf.cell(card_w - 4, 3.5, t(sub))
 
-    # 4) Faixa inferior: Áreas sensíveis atingidas ATÉ ESTA HORA
     eta_y = cards_y + card_h + 2.2
     reached = meta["areas_atingidas_ate_hora"]
     pdf.set_fill_color(254, 242, 242) if reached else pdf.set_fill_color(240, 253, 244)
@@ -874,15 +944,19 @@ def _add_bulletin_page(
         parts = [f"{r['area']} [ISL {r['isl']} — {r['eta_label']}]" for r in reached]
         body = "  •  ".join(parts)
     else:
-        pdf.cell(272, 4.0, t("ÁREAS SENSÍVEIS MONITORADAS:"))
-        body = "Nenhuma área sensível cadastrada atingida até o presente marco temporal."
+        n_obs = meta.get("pontos_situacionais", 0)
+        pdf.cell(272, 4.0, t("ÁREAS SENSÍVEIS E OBSERVAÇÕES SITUACIONAIS:"))
+        body = (
+            f"Nenhuma área sensível cadastrada atingida até este marco. Pontos situacionais plotados (campo/SAR): {n_obs}."
+            if n_obs
+            else "Nenhuma área sensível cadastrada atingida até o presente marco temporal."
+        )
 
     pdf.set_font(font_family, "", 7.2)
     pdf.set_text_color(30, 41, 59)
     pdf.set_xy(12.5, eta_y + 6.0)
     pdf.multi_cell(272, 3.8, t(body[:420]))
 
-    # Rodapé
     pdf.set_text_color(100, 116, 139)
     pdf.set_font(font_family, "", 6.5)
     pdf.set_xy(10, 203.0)
@@ -1014,9 +1088,6 @@ def _add_cover_summary_page(
         ty += 5.4
 
 
-# =============================================================================
-# FUNÇÕES PÚBLICAS DE EXPORTAÇÃO
-# =============================================================================
 def build_single_hour_pdf_bytes(
     result: Dict[str, Any],
     h_int: int,
@@ -1027,12 +1098,14 @@ def build_single_hour_pdf_bytes(
     land_geojson: Optional[Dict[str, Any]] = None,
     sens_geojson: Optional[Dict[str, Any]] = None,
     paposs_geojson: Optional[Dict[str, Any]] = None,
+    observations_df: Optional[pd.DataFrame] = None,
 ) -> bytes:
-    ov_bounds = compute_overview_bounds(result, origin_lat, origin_lon)
+    ov_bounds = compute_overview_bounds(result, origin_lat, origin_lon, observations_df)
     png_bytes, meta = render_hour_map_png(
         result, h_int, origin_lat, origin_lon, oil_color, options,
         land_geojson=land_geojson, sens_geojson=sens_geojson,
-        paposs_geojson=paposs_geojson, overview_bounds=ov_bounds, add_caption_bar=False,
+        paposs_geojson=paposs_geojson, overview_bounds=ov_bounds,
+        add_caption_bar=False, observations_df=observations_df,
     )
     pdf, font_family, is_utf8 = _init_pdf()
     _add_bulletin_page(pdf, font_family, is_utf8, png_bytes, meta, options, origin_lat, origin_lon)
@@ -1049,16 +1122,17 @@ def build_injects_zip_bytes(
     land_geojson: Optional[Dict[str, Any]] = None,
     sens_geojson: Optional[Dict[str, Any]] = None,
     paposs_geojson: Optional[Dict[str, Any]] = None,
+    observations_df: Optional[pd.DataFrame] = None,
 ) -> bytes:
-    """Gera ZIP com 1 PDF individual por marco selecionado (sem vazamento de horas futuras)."""
-    ov_bounds = compute_overview_bounds(result, origin_lat, origin_lon)
+    ov_bounds = compute_overview_bounds(result, origin_lat, origin_lon, observations_df)
     zbuf = io.BytesIO()
     with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for h_int in sorted(hours):
             png_bytes, meta = render_hour_map_png(
                 result, h_int, origin_lat, origin_lon, oil_color, options,
                 land_geojson=land_geojson, sens_geojson=sens_geojson,
-                paposs_geojson=paposs_geojson, overview_bounds=ov_bounds, add_caption_bar=False,
+                paposs_geojson=paposs_geojson, overview_bounds=ov_bounds,
+                add_caption_bar=False, observations_df=observations_df,
             )
             pdf, font_family, is_utf8 = _init_pdf()
             _add_bulletin_page(pdf, font_family, is_utf8, png_bytes, meta, options, origin_lat, origin_lon)
@@ -1077,10 +1151,10 @@ def build_complete_booklet_pdf_bytes(
     land_geojson: Optional[Dict[str, Any]] = None,
     sens_geojson: Optional[Dict[str, Any]] = None,
     paposs_geojson: Optional[Dict[str, Any]] = None,
+    observations_df: Optional[pd.DataFrame] = None,
 ) -> bytes:
-    """Gera PDF multipágina completo (Capa/Resumo + Gráfico + 1 página por marco)."""
     sorted_hours = sorted(hours)
-    ov_bounds = compute_overview_bounds(result, origin_lat, origin_lon)
+    ov_bounds = compute_overview_bounds(result, origin_lat, origin_lon, observations_df)
     pdf, font_family, is_utf8 = _init_pdf()
 
     _add_cover_summary_page(pdf, font_family, is_utf8, result, options, origin_lat, origin_lon, sorted_hours)
@@ -1089,7 +1163,8 @@ def build_complete_booklet_pdf_bytes(
         png_bytes, meta = render_hour_map_png(
             result, h_int, origin_lat, origin_lon, oil_color, options,
             land_geojson=land_geojson, sens_geojson=sens_geojson,
-            paposs_geojson=paposs_geojson, overview_bounds=ov_bounds, add_caption_bar=False,
+            paposs_geojson=paposs_geojson, overview_bounds=ov_bounds,
+            add_caption_bar=False, observations_df=observations_df,
         )
         _add_bulletin_page(pdf, font_family, is_utf8, png_bytes, meta, options, origin_lat, origin_lon)
 
@@ -1106,10 +1181,11 @@ def build_storyboard_png_zip_bytes(
     land_geojson: Optional[Dict[str, Any]] = None,
     sens_geojson: Optional[Dict[str, Any]] = None,
     paposs_geojson: Optional[Dict[str, Any]] = None,
+    observations_df: Optional[pd.DataFrame] = None,
 ) -> bytes:
-    """Gera ZIP com PNGs em alta resolução por marco + manifest.json (pronto para storyboard e futuro app)."""
     sorted_hours = sorted(hours)
-    ov_bounds = compute_overview_bounds(result, origin_lat, origin_lon)
+    obs_rows = _clean_observations(observations_df)
+    ov_bounds = compute_overview_bounds(result, origin_lat, origin_lon, observations_df)
     manifest_frames: List[Dict[str, Any]] = []
 
     zbuf = io.BytesIO()
@@ -1118,7 +1194,8 @@ def build_storyboard_png_zip_bytes(
             png_bytes, meta = render_hour_map_png(
                 result, h_int, origin_lat, origin_lon, oil_color, options,
                 land_geojson=land_geojson, sens_geojson=sens_geojson,
-                paposs_geojson=paposs_geojson, overview_bounds=ov_bounds, add_caption_bar=True,
+                paposs_geojson=paposs_geojson, overview_bounds=ov_bounds,
+                add_caption_bar=True, observations_df=observations_df,
             )
             fname = f"Mapa_{format_file_stamp(options.t0_dt, h_int)}.png"
             zf.writestr(fname, png_bytes)
@@ -1132,7 +1209,7 @@ def build_storyboard_png_zip_bytes(
 
         manifest = {
             "app": "SimDeriva",
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "cenario": options.scenario_name,
             "produto": options.oil_name,
             "exercicio_simulado": options.is_exercise,
@@ -1140,6 +1217,7 @@ def build_storyboard_png_zip_bytes(
             "origem": {"lat": origin_lat, "lon": origin_lon},
             "enquadramento": options.framing_mode,
             "mapa_base": options.basemap,
+            "observacoes_situacionais": obs_rows,
             "frames": manifest_frames,
         }
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
