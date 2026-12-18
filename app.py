@@ -9,6 +9,13 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit_folium import st_folium
 
+from core.ais_matcher import (
+    ais_matches_to_geojson_bytes,
+    generate_sample_ais_csv_bytes,
+    load_ais_file,
+    match_ais_against_hindcast,
+)
+from core.cmems import is_cmems_available, resolve_cmems_credentials
 from core.exporters import (
     to_csv_bytes,
     to_field_truth_package_bytes,
@@ -31,6 +38,8 @@ from core.pdf_report import (
 from core.physics import SimulationConfig, run_simulation
 from core.plans import NATIONAL_PLAN_ID, get_plan_by_id, list_available_plans, load_plan_layers
 from core.regional import (
+    CURR_SRC_CMEMS,
+    CURR_SRC_OPENMETEO,
     RegionalConfig,
     build_situational_pdf_bytes,
     regional_to_geojson_bytes,
@@ -58,6 +67,11 @@ STAR_SVG = (
     '<svg width="20" height="20" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
     '<polygon points="12,1.5 15.1,8.2 22.4,9.1 17,14.1 18.4,21.4 12,17.8 5.6,21.4 7,14.1 1.6,9.1 8.9,8.2" '
     'fill="#EF4444" stroke="#111827" stroke-width="1.4"/>'
+    "</svg>"
+)
+CPA_TRIANGLE_SVG = (
+    '<svg width="18" height="18" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">'
+    '<polygon points="10,2 19,18 1,18" fill="#C026D3" stroke="#FFFFFF" stroke-width="1.5"/>'
     "</svg>"
 )
 
@@ -122,7 +136,7 @@ def _init_state(plans: List[Dict[str, Any]]):
         "selected_hour": 0,
         "metocean_msg": "",
         "export_cache": {},
-        # Estado do Modo Regional (Etapa 2)
+        # Estado do Modo Regional (Etapas 2 e 3)
         "reg_mode": "Encadeado (Regressivo → Progressivo)",
         "reg_date": date.today(),
         "reg_time": time(12, 0),
@@ -130,6 +144,9 @@ def _init_state(plans: List[Dict[str, Any]]):
         "reg_fwd_days": 4,
         "reg_seed_source": "Toques Confirmados (aba Observações)",
         "reg_include_sar_fwd": True,
+        "reg_curr_source": CURR_SRC_OPENMETEO,
+        "cmems_ui_user": "",
+        "cmems_ui_pass": "",
         "reg_grid_size": 5,
         "reg_grid_pad": 2.5,
         "reg_alert_km": 18.0,
@@ -140,6 +157,14 @@ def _init_state(plans: List[Dict[str, Any]]):
         "reg_title": f"MAPA SITUACIONAL IBAMA {date.today().strftime('%d/%m/%Y')}",
         "reg_result": None,
         "reg_export_cache": {},
+        # Estado do Cruzador Offline AIS (Etapa 3)
+        "ais_raw_df": None,
+        "ais_file_name": "",
+        "ais_match_result": None,
+        "ais_max_dist_km": 35.0,
+        "ais_max_time_h": 6.0,
+        "ais_interpolate": True,
+        "ais_top_plot": 5,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -349,6 +374,37 @@ def _add_observation_layers(m: folium.Map, obs_df: pd.DataFrame):
         fg_sar.add_to(m)
 
 
+def _add_ais_suspect_layers(m: folium.Map, ais_match: Optional[Dict[str, Any]], top_n: int = 5):
+    if not ais_match or ais_match.get("summary_df") is None or ais_match["summary_df"].empty:
+        return
+    tracks = ais_match.get("suspect_tracks", {})
+    fg_ais = folium.FeatureGroup(name=f"Trilhas AIS Suspeitas (Top {top_n})", show=True)
+
+    for _, row in ais_match["summary_df"].head(top_n).iterrows():
+        info = tracks.get(row["vessel_key"])
+        if not info:
+            continue
+        tip_base = (
+            f"{info['vessel_name']} (MMSI {info['mmsi'] or '-'}) | "
+            f"{info['priority']} | Dist. nuvem: {info['dist_min_km']:.1f} km | {info['cpa_dt_utc']}"
+        )
+        if len(info["track_coords"]) >= 2:
+            folium.PolyLine(
+                info["track_coords"],
+                color="#E879F9",
+                weight=2.6,
+                opacity=0.9,
+                tooltip=f"Trilha AIS: {tip_base}",
+            ).add_to(fg_ais)
+        folium.Marker(
+            location=[info["cpa_lat"], info["cpa_lon"]],
+            tooltip=f"CPA (Menor Aproximação): {tip_base}",
+            icon=folium.DivIcon(html=CPA_TRIANGLE_SVG, icon_size=(18, 18), icon_anchor=(9, 12)),
+        ).add_to(fg_ais)
+
+    fg_ais.add_to(m)
+
+
 def _extract_obs_points(obs_df: pd.DataFrame, only_sar: bool = False, only_touch: bool = False) -> List[Tuple[float, float]]:
     if obs_df is None or obs_df.empty:
         return []
@@ -522,7 +578,7 @@ _init_state(plans)
 st.title("SimDeriva")
 st.caption(
     "Simulador de deriva de óleo no mar para Planos de Área, triagem de manchas órfãs "
-    "(regressão de origem e projeção multi-dias) e apoio à primeira resposta."
+    "(regressão de origem, projeção multi-dias, CMEMS e cruzamento offline AIS)."
 )
 
 # ======================== SIDEBAR COMUM ========================
@@ -961,7 +1017,7 @@ if st.session_state.op_mode == MODE_PORT:
                     dcols[3].download_button("Baixar Storyboard (.zip)", data=data, file_name=fn, mime="application/zip", use_container_width=True)
 
 # =============================================================================
-# RAMO B: REGIONAL / MANCHAS ÓRFÃS — GRADE 2D (REGRESSIVO + MULTI-DIAS)
+# RAMO B: REGIONAL / MANCHAS ÓRFÃS — GRADE 2D + CMEMS + CRUZAMENTO AIS OFFLINE
 # =============================================================================
 else:
     land_geojson = plan_layers["land_geojson"]
@@ -995,7 +1051,38 @@ else:
             )
 
         st.divider()
-        st.header("3. Pontos de Entrada")
+        st.header("3. Fonte de Correntes")
+        curr_options = [CURR_SRC_OPENMETEO, CURR_SRC_CMEMS]
+        st.session_state.reg_curr_source = st.radio(
+            "Correntes superficiais:",
+            options=curr_options,
+            index=curr_options.index(st.session_state.reg_curr_source),
+            help="Vento a 10 m vem da Open-Meteo. Correntes podem vir da Open-Meteo Marine ou do Copernicus Marine (resolução nativa ~9 km).",
+        )
+
+        cmems_user, cmems_pass, cmems_cred_src = resolve_cmems_credentials(
+            ui_username=st.session_state.cmems_ui_user,
+            ui_password=st.session_state.cmems_ui_pass,
+            secrets_obj=st.secrets,
+        )
+        if st.session_state.reg_curr_source == CURR_SRC_CMEMS:
+            if not is_cmems_available():
+                st.warning("Pacote `copernicusmarine` não encontrado. Adicione ao `requirements.txt` ou use Open-Meteo.")
+            else:
+                st.caption(f"Credencial CMEMS: **{cmems_cred_src}**")
+                if cmems_cred_src == "Não configurada":
+                    st.info("Configure `[copernicus]` nos Secrets do Streamlit ou informe temporariamente abaixo.")
+                with st.expander("Credenciais CMEMS da sessão (opcional)"):
+                    st.session_state.cmems_ui_user = st.text_input("Usuário Copernicus Marine", value=st.session_state.cmems_ui_user)
+                    st.session_state.cmems_ui_pass = st.text_input("Senha Copernicus Marine", value=st.session_state.cmems_ui_pass, type="password")
+                    cmems_user, cmems_pass, _ = resolve_cmems_credentials(
+                        ui_username=st.session_state.cmems_ui_user,
+                        ui_password=st.session_state.cmems_ui_pass,
+                        secrets_obj=st.secrets,
+                    )
+
+        st.divider()
+        st.header("4. Pontos de Entrada")
         seed_sources = [
             "Toques Confirmados (aba Observações)",
             "Feições Sentinel-1 (aba Observações)",
@@ -1017,7 +1104,7 @@ else:
         st.session_state.lon = mc2.number_input("Lon. manual", value=float(st.session_state.lon), format="%.5f", step=0.05)
 
         with st.expander("Parâmetros da Grade 2D e Alerta Costeiro"):
-            st.session_state.reg_grid_size = st.select_slider("Resolução da grade (N×N nós)", options=[4, 5, 6], value=int(st.session_state.reg_grid_size))
+            st.session_state.reg_grid_size = st.select_slider("Grade de vento (N×N nós)", options=[4, 5, 6], value=int(st.session_state.reg_grid_size))
             st.session_state.reg_grid_pad = st.slider("Margem da grade (°)", 1.5, 5.0, float(st.session_state.reg_grid_pad), 0.5)
             st.session_state.reg_alert_km = st.slider("Buffer Linha de Costa em Alerta (km)", 5.0, 40.0, float(st.session_state.reg_alert_km), 1.0)
             st.session_state.reg_n_particles = st.slider("Nº de partículas", 200, 1200, int(st.session_state.reg_n_particles), 100)
@@ -1026,10 +1113,15 @@ else:
             st.session_state.reg_diffusivity = st.slider("Difusividade regional (m²/s)", 5.0, 50.0, float(st.session_state.reg_diffusivity), 1.0)
 
         st.caption("Costa nacional ativa" if land_geojson else "Sem linha de costa (rode scripts/migrar_estrutura_planos.py)")
-        run_reg_clicked = st.button("Baixar Grade 2D (Open-Meteo) e Executar", type="primary", use_container_width=True)
+        run_reg_clicked = st.button("Baixar Grade 2D e Executar", type="primary", use_container_width=True)
 
-    tab_rmap, tab_robs, tab_rexport = st.tabs(
-        ["Mapa Situacional (Regional)", "Observações (Campo / SAR)", "Resultados e Exportação Situacional"]
+    tab_rmap, tab_robs, tab_rais, tab_rexport = st.tabs(
+        [
+            "Mapa Situacional (Regional)",
+            "Observações (Campo / SAR)",
+            "Cruzamento AIS (Offline)",
+            "Resultados e Exportação Situacional",
+        ]
     )
 
     with tab_robs:
@@ -1067,9 +1159,12 @@ else:
             grid_size=int(st.session_state.reg_grid_size),
             grid_pad_deg=float(st.session_state.reg_grid_pad),
             alert_buffer_km=float(st.session_state.reg_alert_km),
+            currents_source=st.session_state.reg_curr_source,
+            cmems_username=cmems_user,
+            cmems_password=cmems_pass,
         )
         try:
-            with st.spinner("Consultando grade 2D (vento + correntes) na Open-Meteo e integrando trajetórias..."):
+            with st.spinner("Baixando grade 2D (vento + correntes) e integrando trajetórias..."):
                 st.session_state.reg_result = run_regional_analysis(
                     cfg=rcfg,
                     seed_points=seeds,
@@ -1077,15 +1172,113 @@ else:
                     extra_forward_points=extra_fwd,
                 )
                 st.session_state.reg_export_cache = {}
+                st.session_state.ais_match_result = None
         except Exception as e:
             st.error(f"Falha na modelagem regional: {e}")
 
+    # ======================== ABA CRUZAMENTO AIS OFFLINE ========================
+    with tab_rais:
+        st.subheader("Cruzamento Offline de Trilhas AIS contra a Nuvem Regressiva")
+        st.caption(
+            "Faça upload de um arquivo **CSV** ou **GeoJSON** de tráfego marítimo (fornecido por SISTRAM/Marinha, CENSIPAM, "
+            "Global Fishing Watch ou exportação AIS). O SimDeriva cruza cada posição no tempo e no espaço contra a trajetória "
+            "regressiva e classifica os navios por menor distância (CPA)."
+        )
+
+        reg_res_ais = st.session_state.reg_result
+        cloud_hist = reg_res_ais["backward"]["cloud_history"] if (reg_res_ais and reg_res_ais.get("backward")) else None
+
+        ac1, ac2 = st.columns([2, 1])
+        ais_file = ac1.file_uploader(
+            "Enviar arquivo AIS (.csv ou .geojson)",
+            type=["csv", "geojson", "json"],
+            key="upl_ais_file",
+        )
+        ac2.download_button(
+            "Baixar CSV AIS de Exemplo (Teste)",
+            data=generate_sample_ais_csv_bytes(cloud_hist),
+            file_name="exemplo_trilhas_ais.csv",
+            mime="text/csv",
+            use_container_width=True,
+            help="Gera 3 embarcações fictícias calibradas na origem da regressão atual para testar o cruzamento.",
+        )
+
+        if ais_file is not None:
+            if ais_file.name != st.session_state.ais_file_name or st.session_state.ais_raw_df is None:
+                try:
+                    st.session_state.ais_raw_df = load_ais_file(ais_file.name, ais_file.read())
+                    st.session_state.ais_file_name = ais_file.name
+                    st.session_state.ais_match_result = None
+                    st.success(
+                        f"Arquivo '{ais_file.name}' lido: **{len(st.session_state.ais_raw_df)}** posições de "
+                        f"**{st.session_state.ais_raw_df['vessel_key'].nunique()}** embarcação(ões)."
+                    )
+                except Exception as e:
+                    st.error(f"Erro ao ler arquivo AIS: {e}")
+
+        p1, p2, p3, p4 = st.columns(4)
+        st.session_state.ais_max_dist_km = p1.slider("Raio máx. à nuvem (km)", 5.0, 100.0, float(st.session_state.ais_max_dist_km), 5.0)
+        st.session_state.ais_max_time_h = p2.slider("Tolerância temporal Δt (h)", 1.0, 24.0, float(st.session_state.ais_max_time_h), 1.0)
+        st.session_state.ais_top_plot = p3.slider("Top navios no mapa/PDF", 1, 15, int(st.session_state.ais_top_plot), 1)
+        st.session_state.ais_interpolate = p4.checkbox("Interpolar entre pings AIS", value=bool(st.session_state.ais_interpolate))
+
+        if not cloud_hist:
+            st.info("Execute primeiro uma modelagem **Regressiva** ou **Encadeada** para habilitar o cruzamento espaço-temporal.")
+        elif st.session_state.ais_raw_df is None:
+            st.info("Envie um arquivo AIS (.csv ou .geojson) acima — ou baixe o **CSV AIS de Exemplo** para testar o fluxo.")
+        else:
+            if st.button("Executar Cruzamento Espaço-Temporal AIS", type="primary", use_container_width=True):
+                try:
+                    with st.spinner("Cruzando posições AIS contra o histórico da nuvem regressiva..."):
+                        st.session_state.ais_match_result = match_ais_against_hindcast(
+                            ais_df=st.session_state.ais_raw_df,
+                            cloud_history=cloud_hist,
+                            max_dist_km=float(st.session_state.ais_max_dist_km),
+                            max_time_diff_h=float(st.session_state.ais_max_time_h),
+                            interpolate_tracks=bool(st.session_state.ais_interpolate),
+                        )
+                        st.session_state.reg_export_cache = {}
+                except Exception as e:
+                    st.error(f"Falha no cruzamento AIS: {e}")
+
+        ais_res = st.session_state.ais_match_result
+        if ais_res is not None:
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Embarcações Analisadas", ais_res["n_vessels_total"])
+            k2.metric("Posições AIS Lidas", ais_res["n_fixes_total"])
+            k3.metric("Navios dentro do Raio", ais_res["n_suspects"])
+
+            if ais_res["n_suspects"] == 0:
+                st.warning("Nenhuma embarcação cruzou a nuvem regressiva dentro do raio e tolerância temporal definidos.")
+            else:
+                display_df = ais_res["summary_df"].drop(columns=["vessel_key"], errors="ignore")
+                st.subheader("Ranking de Embarcações Prioritárias (menor distância à nuvem)")
+                st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+                e1, e2 = st.columns(2)
+                e1.download_button(
+                    "Baixar Ranking AIS (.csv)",
+                    data=display_df.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="simderiva_ranking_ais.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+                e2.download_button(
+                    "Baixar Trilhas e CPAs Suspeitos (.geojson — QGIS)",
+                    data=ais_matches_to_geojson_bytes(ais_res, top_n=int(st.session_state.ais_top_plot)),
+                    file_name="simderiva_trilhas_ais_suspeitas.geojson",
+                    mime="application/geo+json",
+                    use_container_width=True,
+                )
+                st.caption("As trilhas suspeitas e os pontos de menor aproximação (triângulos magenta) já estão exibidos na aba **Mapa Situacional (Regional)** e no PDF.")
+
+    # ======================== ABA MAPA SITUACIONAL REGIONAL ========================
     with tab_rmap:
         reg_res = st.session_state.reg_result
         if reg_res:
             ginfo = reg_res["grid_info"]
             if ginfo.get("warning"):
-                st.warning(ginfo["warning"])
+                st.info(ginfo["warning"])
 
             eo = reg_res.get("estimated_origin")
             n_beach = len(reg_res["forward"]["beached_records"]) if reg_res.get("forward") else 0
@@ -1099,14 +1292,14 @@ else:
             rm2.metric("Linha de Costa em Alerta", f"{reg_res['alert_coast_km']:.1f} km")
             rm3.metric("Toques Projetados (Modelo)", f"{n_beach} pontos")
             rm4.metric(
-                "Grade 2D Open-Meteo",
-                f"{ginfo['n_nodes']} nós ({ginfo['n_hours']}h)",
-                "Vento + Correntes" if ginfo["has_currents"] else "Somente Vento",
+                "Fonte de Correntes",
+                ginfo.get("curr_source", "Open-Meteo")[:26],
+                f"{ginfo.get('curr_n_nodes', ginfo['n_nodes'])} nós | {ginfo['n_hours']}h",
             )
         else:
             st.info(
                 "Marque os **Toques Confirmados** e/ou **Feições Sentinel-1** clicando no mapa (ou na aba Observações), "
-                "ajuste os dias de regressão/projeção na barra lateral e clique em **Baixar Grade 2D (Open-Meteo) e Executar**."
+                "escolha a fonte de correntes (Open-Meteo ou Copernicus Marine) e clique em **Baixar Grade 2D e Executar**."
             )
 
         click_options_reg = ["Definir Origem", "Marcar Toque Confirmado (IBAMA)", "Marcar Feição Sentinel-1 (SAR)"]
@@ -1193,9 +1386,10 @@ else:
                 weight=1.2,
                 dash_array="4,4",
                 fill=False,
-                tooltip="Domínio da Grade 2D Open-Meteo",
-            ).add_to(folium.FeatureGroup(name="Domínio Grade 2D (Open-Meteo)", show=False).add_to(m))
+                tooltip="Domínio da Grade 2D",
+            ).add_to(folium.FeatureGroup(name="Domínio Grade 2D", show=False).add_to(m))
 
+        _add_ais_suspect_layers(m, st.session_state.ais_match_result, top_n=int(st.session_state.ais_top_plot))
         _add_observation_layers(m, st.session_state.obs_df)
 
         if st.session_state.reg_seed_source == "Coordenada Manual abaixo":
@@ -1233,6 +1427,7 @@ else:
                     _set_obs_base(pd.concat([st.session_state.obs_df, new_row], ignore_index=True))
                 st.rerun()
 
+    # ======================== ABA EXPORTAÇÃO SITUACIONAL ========================
     with tab_rexport:
         reg_res = st.session_state.reg_result
         if not reg_res:
@@ -1246,7 +1441,11 @@ else:
             rb1, rb2, rb3 = st.columns(3)
             rb1.download_button(
                 "Baixar Camadas Situacionais (.geojson — QGIS)",
-                data=regional_to_geojson_bytes(reg_res, st.session_state.obs_df),
+                data=regional_to_geojson_bytes(
+                    reg_res, st.session_state.obs_df,
+                    ais_match=st.session_state.ais_match_result,
+                    top_ais=int(st.session_state.ais_top_plot),
+                ),
                 file_name="simderiva_situacional_regional.geojson",
                 mime="application/geo+json",
                 use_container_width=True,
@@ -1255,7 +1454,9 @@ else:
                 with st.spinner("Renderizando Mapa Situacional em alta definição..."):
                     png_b, _ = render_situational_map_png(
                         reg_res, title=st.session_state.reg_title, basemap=reg_basemap,
-                        land_geojson=land_geojson, observations_df=st.session_state.obs_df, dpi=180,
+                        land_geojson=land_geojson, observations_df=st.session_state.obs_df,
+                        ais_match=st.session_state.ais_match_result,
+                        top_ais=int(st.session_state.ais_top_plot), dpi=180,
                     )
                     st.session_state.reg_export_cache["png"] = png_b
 
@@ -1264,6 +1465,8 @@ else:
                     pdf_b = build_situational_pdf_bytes(
                         reg_res, title=st.session_state.reg_title, basemap=reg_basemap,
                         land_geojson=land_geojson, observations_df=st.session_state.obs_df,
+                        ais_match=st.session_state.ais_match_result,
+                        top_ais=int(st.session_state.ais_top_plot),
                     )
                     st.session_state.reg_export_cache["pdf"] = pdf_b
 
@@ -1276,19 +1479,35 @@ else:
                     dc2.download_button("Baixar Mapa Situacional (.pdf)", data=rcache["pdf"], file_name="simderiva_mapa_situacional.pdf", mime="application/pdf", use_container_width=True)
 
             st.divider()
-            st.subheader("2. Síntese para Despacho (CISMAR / Capitania / CENSIPAM / Nupaems)")
+            st.subheader("2. Síntese para Despacho (CISMAR / Capitania / CENSIPAM / Sentinel-1)")
             eo = reg_res.get("estimated_origin")
+            if eo and eo.get("copernicus_browser_url"):
+                st.link_button(
+                    "Abrir Origem Estimada no Copernicus Browser (Buscar Radar Sentinel-1 SAR)",
+                    url=eo["copernicus_browser_url"],
+                    use_container_width=True,
+                )
+
             eo_txt = (
                 f"- Origem provável estimada (regressiva): {eo['dt_label']} | Lat/Lon: ({eo['lat']:.6f}; {eo['lon']:.6f})\n"
                 if eo
                 else "- Origem estimada: não executada (modo somente progressivo).\n"
             )
+            ais_m = st.session_state.ais_match_result
+            ais_txt = ""
+            if ais_m and ais_m.get("summary_df") is not None and not ais_m["summary_df"].empty:
+                top_r = ais_m["summary_df"].iloc[0]
+                ais_txt = (
+                    f"- Cruzamento AIS offline: {ais_m['n_suspects']} embarcação(ões) no raio | "
+                    f"Mais próxima: {top_r['Embarcação']} (MMSI {top_r['MMSI']}) a {top_r['Dist. Mín. Nuvem (km)']:.1f} km em {top_r['Encontro (UTC)']} UTC\n"
+                )
             dispatch_text = (
                 f"TRIAGEM EXPEDITA DE DERIVA — SIMDERIVA (IBAMA)\n"
                 f"- Referência: {reg_res['ref_dt_utc'].strftime('%d/%m/%Y %H:%M UTC')} | Modo: {reg_res['mode']}\n"
                 f"{eo_txt}"
+                f"{ais_txt}"
                 f"- Extensão estimada da Linha de Costa em Alerta: {reg_res['alert_coast_km']:.1f} km\n"
-                f"- Grade 2D Open-Meteo: {reg_res['grid_info']['n_nodes']} nós ({'Vento + Correntes' if reg_res['grid_info']['has_currents'] else 'Somente Vento'})\n"
+                f"- Fonte de correntes: {reg_res['grid_info'].get('curr_source', 'Open-Meteo Marine')}\n"
                 f"- Anexo recomendado para cruzamento AIS/SISTRAM/Sentinel-1: simderiva_situacional_regional.geojson"
             )
             st.code(dispatch_text, language="text")
