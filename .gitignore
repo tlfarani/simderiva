@@ -1,3 +1,5 @@
 
 *simpaposs*.json
 *verdade_campo*.json
+
+.streamlit/secrets.toml
