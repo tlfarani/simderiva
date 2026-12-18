@@ -881,10 +881,8 @@ if st.session_state.op_mode == MODE_PORT:
                 folium.CircleMarker(location=pt, radius=3, color="#B91C1C", fill=True, fill_opacity=0.9, tooltip="Óleo encalhado na costa (simulado)").add_to(m)
 
         folium.LayerControl().add_to(m)
-        map_state = st_folium(m, width=None, height=560, returned_objects=["last_clicked", "zoom"])
+        map_state = st_folium(m, width=None, height=560, returned_objects=["last_clicked"], key="port_map")
 
-        if map_state and map_state.get("zoom"):
-            st.session_state.map_zoom = int(map_state["zoom"])
 
         if map_state and map_state.get("last_clicked"):
             click_lat = round(float(map_state["last_clicked"]["lat"]), 5)
@@ -1400,10 +1398,8 @@ else:
             ).add_to(m)
 
         folium.LayerControl().add_to(m)
-        map_state = st_folium(m, width=None, height=580, returned_objects=["last_clicked", "zoom"], key="reg_map")
+        map_state = st_folium(m, width=None, height=580, returned_objects=["last_clicked"], key="reg_map")
 
-        if map_state and map_state.get("zoom"):
-            st.session_state.map_zoom = int(map_state["zoom"])
 
         if map_state and map_state.get("last_clicked"):
             click_lat = round(float(map_state["last_clicked"]["lat"]), 5)
