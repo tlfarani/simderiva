@@ -1,7 +1,7 @@
 import io
 import json
 from datetime import date, datetime, time, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import folium
 import pandas as pd
@@ -45,6 +45,7 @@ from core.regional import (
     regional_to_geojson_bytes,
     render_situational_map_png,
     run_regional_analysis,
+    search_sentinel1_passes,
 )
 
 st.set_page_config(
@@ -57,6 +58,13 @@ OBS_COLUMNS = ["tipo", "local", "lat", "lon", "data_hora", "observacao"]
 
 MODE_PORT = "Plano de Área (Escala Portuária / Simulado)"
 MODE_REGIONAL = "Regional / Manchas Órfãs (Regressivo & Multi-Dias)"
+
+WIND_PRESETS = {
+    "Óleo intemperizado / pelotas subsuperficiais (0,5% vento)": 0.5,
+    "Óleo pesado / emulsão envelhecida (1,0% vento)": 1.0,
+    "Óleo fresco na superfície (3,0% vento)": 3.0,
+    "Personalizado (definir nos parâmetros avançados)": None,
+}
 
 DIAMOND_SVG = (
     '<svg width="18" height="18" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">'
@@ -136,12 +144,14 @@ def _init_state(plans: List[Dict[str, Any]]):
         "selected_hour": 0,
         "metocean_msg": "",
         "export_cache": {},
-        # Estado do Modo Regional (Etapas 2 e 3)
+        # Estado do Modo Regional
         "reg_mode": "Encadeado (Regressivo → Progressivo)",
         "reg_date": date.today(),
         "reg_time": time(12, 0),
-        "reg_back_days": 10,
+        "reg_back_days": 16,
         "reg_fwd_days": 4,
+        "reg_beaching_window_h": 24,
+        "reg_wind_preset": "Óleo intemperizado / pelotas subsuperficiais (0,5% vento)",
         "reg_seed_source": "Toques Confirmados (aba Observações)",
         "reg_include_sar_fwd": True,
         "reg_curr_source": CURR_SRC_OPENMETEO,
@@ -151,13 +161,15 @@ def _init_state(plans: List[Dict[str, Any]]):
         "reg_grid_pad": 2.5,
         "reg_alert_km": 18.0,
         "reg_n_particles": 600,
-        "reg_wind_pct": 3.0,
+        "reg_wind_pct": 0.5,
         "reg_deflection": 15.0,
         "reg_diffusivity": 18.0,
         "reg_title": f"MAPA SITUACIONAL IBAMA {date.today().strftime('%d/%m/%Y')}",
         "reg_result": None,
         "reg_export_cache": {},
-        # Estado do Cruzador Offline AIS (Etapa 3)
+        # Sentinel-1 e AIS
+        "s1_passes": [],
+        "s1_msg": "",
         "ais_raw_df": None,
         "ais_file_name": "",
         "ais_match_result": None,
@@ -405,11 +417,37 @@ def _add_ais_suspect_layers(m: folium.Map, ais_match: Optional[Dict[str, Any]], 
     fg_ais.add_to(m)
 
 
-def _extract_obs_points(obs_df: pd.DataFrame, only_sar: bool = False, only_touch: bool = False) -> List[Tuple[float, float]]:
+def _add_sentinel1_footprints(m: folium.Map, s1_passes: List[Dict[str, Any]]):
+    if not s1_passes:
+        return
+    fg_s1 = folium.FeatureGroup(name=f"Passagens Sentinel-1 IW_GRD ({len(s1_passes)})", show=True)
+    for sp in s1_passes[:12]:
+        fp = sp.get("footprint_geojson")
+        if not fp:
+            continue
+        highlight = sp.get("cobre_origem") or sp.get("cobre_corredor")
+        color = "#F97316" if highlight else "#94A3B8"
+        tip = f"{sp['satelite']} ({sp['polarizacao']}) | {sp['dt_label']} | {'Cobre corredor/origem' if highlight else 'Área adjacente'}"
+        folium.GeoJson(
+            {"type": "Feature", "properties": {"tip": tip}, "geometry": fp},
+            style_function=lambda _, c=color, h=highlight: {
+                "color": c,
+                "weight": 1.8 if h else 1.0,
+                "dashArray": "6, 4",
+                "fillColor": c,
+                "fillOpacity": 0.06 if h else 0.02,
+            },
+            tooltip=tip,
+        ).add_to(fg_s1)
+    fg_s1.add_to(m)
+
+
+def _extract_obs_records(obs_df: pd.DataFrame, only_sar: bool = False, only_touch: bool = False) -> List[Dict[str, Any]]:
+    """Extrai pontos preservando data_hora e local individuais de cada linha."""
     if obs_df is None or obs_df.empty:
         return []
     valid = obs_df.dropna(subset=["lat", "lon"])
-    pts: List[Tuple[float, float]] = []
+    recs: List[Dict[str, Any]] = []
     for _, r in valid.iterrows():
         tipo = str(r.get("tipo") or OBS_TOUCH)
         is_sar = ("Sentinel" in tipo) or ("SAR" in tipo)
@@ -417,15 +455,23 @@ def _extract_obs_points(obs_df: pd.DataFrame, only_sar: bool = False, only_touch
             continue
         if only_touch and is_sar:
             continue
-        pts.append((float(r["lat"]), float(r["lon"])))
-    return pts
+        recs.append(
+            {
+                "lat": float(r["lat"]),
+                "lon": float(r["lon"]),
+                "data_hora": str(r.get("data_hora") or "").strip(),
+                "local": str(r.get("local") or "").strip(),
+            }
+        )
+    return recs
 
 
 def _render_observations_tab():
     st.subheader("Pontos Situacionais — Toques Confirmados e Detecções Sentinel-1 (SAR)")
     st.caption(
         "Cadastre ocorrências de campo (losango vermelho) e feições suspeitas em radar Sentinel-1 (estrela vermelha). "
-        "No Modo Regional, estes pontos alimentam diretamente a modelagem regressiva (busca de origem) e progressiva."
+        "No Modo Regional, a coluna **Data/Hora** é respeitada individualmente por ponto (ex.: `15/12/2026 12:00 UTC` "
+        "em Pitimbu e `16/12/2026 12:00 UTC` em Natal)."
     )
 
     oc1, oc2 = st.columns([2, 1])
@@ -458,7 +504,7 @@ def _render_observations_tab():
             "local": st.column_config.TextColumn("Local / Identificação"),
             "lat": st.column_config.NumberColumn("Latitude", format="%.5f"),
             "lon": st.column_config.NumberColumn("Longitude", format="%.5f"),
-            "data_hora": st.column_config.TextColumn("Data/Hora (ex.: 17/12/2026 15h UTC)"),
+            "data_hora": st.column_config.TextColumn("Data/Hora UTC (ex.: 15/12/2026 12:00)"),
             "observacao": st.column_config.TextColumn("Observação"),
         },
     )
@@ -578,7 +624,7 @@ _init_state(plans)
 st.title("SimDeriva")
 st.caption(
     "Simulador de deriva de óleo no mar para Planos de Área, triagem de manchas órfãs "
-    "(regressão de origem, projeção multi-dias, CMEMS e cruzamento offline AIS)."
+    "(regressão multi-ponto, projeção multi-dias, CMEMS, Sentinel-1 e cruzamento offline AIS)."
 )
 
 # ======================== SIDEBAR COMUM ========================
@@ -700,7 +746,7 @@ if st.session_state.op_mode == MODE_PORT:
 
         with st.expander("Parâmetros físicos avançados"):
             st.session_state.n_particles = st.slider("Nº de partículas", 200, 2000, int(st.session_state.n_particles), 100)
-            st.session_state.wind_factor_pct = st.slider("Arraste pelo vento (%)", 1.0, 5.0, float(st.session_state.wind_factor_pct), 0.1)
+            st.session_state.wind_factor_pct = st.slider("Arraste pelo vento (%)", 0.0, 5.0, float(st.session_state.wind_factor_pct), 0.1)
             st.session_state.deflection_deg = st.slider("Deflexão Coriolis/Ekman (°)", 0.0, 25.0, float(st.session_state.deflection_deg), 1.0)
             st.session_state.diffusivity = st.slider("Difusividade turbulenta (m²/s)", 1.0, 25.0, float(st.session_state.diffusivity), 1.0)
             st.session_state.seed = st.number_input("Seed (reprodutibilidade)", min_value=1, value=int(st.session_state.seed), step=1)
@@ -883,7 +929,6 @@ if st.session_state.op_mode == MODE_PORT:
         folium.LayerControl().add_to(m)
         map_state = st_folium(m, width=None, height=560, returned_objects=["last_clicked"], key="port_map")
 
-
         if map_state and map_state.get("last_clicked"):
             click_lat = round(float(map_state["last_clicked"]["lat"]), 5)
             click_lon = round(float(map_state["last_clicked"]["lng"]), 5)
@@ -1015,7 +1060,7 @@ if st.session_state.op_mode == MODE_PORT:
                     dcols[3].download_button("Baixar Storyboard (.zip)", data=data, file_name=fn, mime="application/zip", use_container_width=True)
 
 # =============================================================================
-# RAMO B: REGIONAL / MANCHAS ÓRFÃS — GRADE 2D + CMEMS + CRUZAMENTO AIS OFFLINE
+# RAMO B: REGIONAL / MANCHAS ÓRFÃS — GRADE 2D + CMEMS + SENTINEL-1 + AIS OFFLINE
 # =============================================================================
 else:
     land_geojson = plan_layers["land_geojson"]
@@ -1034,7 +1079,7 @@ else:
             index=reg_modes.index(st.session_state.reg_mode),
         )
 
-        st.caption("Data e hora de referência dos toques ou da detecção (em UTC):")
+        st.caption("Data/hora de referência geral (UTC). Pontos com Data/Hora própria na aba Observações usam o horário individual.")
         rc1, rc2 = st.columns(2)
         st.session_state.reg_date = rc1.date_input("Data ref. (UTC)", value=st.session_state.reg_date, format="DD/MM/YYYY")
         st.session_state.reg_time = rc2.time_input("Hora ref. (UTC)", value=st.session_state.reg_time, step=900)
@@ -1043,10 +1088,25 @@ else:
             st.session_state.reg_back_days = st.slider(
                 "Regressão no passado (dias)", min_value=1, max_value=30, value=int(st.session_state.reg_back_days)
             )
+            st.session_state.reg_beaching_window_h = st.slider(
+                "Janela de incerteza de encalhe (h antes da avistagem)",
+                min_value=0,
+                max_value=48,
+                value=int(st.session_state.reg_beaching_window_h),
+                step=6,
+                help="Distribui a partida retroativa nas 24–48h anteriores à avistagem na praia, cobrindo ciclos de maré anteriores.",
+            )
         if "Progressivo" in st.session_state.reg_mode:
             st.session_state.reg_fwd_days = st.slider(
                 "Projeção futura a partir da ref. (dias)", min_value=1, max_value=7, value=int(st.session_state.reg_fwd_days)
             )
+
+        preset_labels = list(WIND_PRESETS.keys())
+        cur_p_idx = preset_labels.index(st.session_state.reg_wind_preset) if st.session_state.reg_wind_preset in preset_labels else 0
+        chosen_wind_preset = st.selectbox("Perfil de arraste pelo vento", options=preset_labels, index=cur_p_idx)
+        st.session_state.reg_wind_preset = chosen_wind_preset
+        if WIND_PRESETS[chosen_wind_preset] is not None:
+            st.session_state.reg_wind_pct = float(WIND_PRESETS[chosen_wind_preset])
 
         st.divider()
         st.header("3. Fonte de Correntes")
@@ -1055,7 +1115,7 @@ else:
             "Correntes superficiais:",
             options=curr_options,
             index=curr_options.index(st.session_state.reg_curr_source),
-            help="Vento a 10 m vem da Open-Meteo. Correntes podem vir da Open-Meteo Marine ou do Copernicus Marine (resolução nativa ~9 km).",
+            help="Vento a 10 m vem da Open-Meteo. Correntes podem vir da Open-Meteo Marine ou do Copernicus Marine (~9 km).",
         )
 
         cmems_user, cmems_pass, cmems_cred_src = resolve_cmems_credentials(
@@ -1106,17 +1166,18 @@ else:
             st.session_state.reg_grid_pad = st.slider("Margem da grade (°)", 1.5, 5.0, float(st.session_state.reg_grid_pad), 0.5)
             st.session_state.reg_alert_km = st.slider("Buffer Linha de Costa em Alerta (km)", 5.0, 40.0, float(st.session_state.reg_alert_km), 1.0)
             st.session_state.reg_n_particles = st.slider("Nº de partículas", 200, 1200, int(st.session_state.reg_n_particles), 100)
-            st.session_state.reg_wind_pct = st.slider("Arraste pelo vento (%)", 1.0, 5.0, float(st.session_state.reg_wind_pct), 0.1)
+            st.session_state.reg_wind_pct = st.slider("Arraste pelo vento (%)", 0.0, 5.0, float(st.session_state.reg_wind_pct), 0.1)
             st.session_state.reg_deflection = st.slider("Deflexão Coriolis/Ekman (°)", 0.0, 25.0, float(st.session_state.reg_deflection), 1.0)
             st.session_state.reg_diffusivity = st.slider("Difusividade regional (m²/s)", 5.0, 50.0, float(st.session_state.reg_diffusivity), 1.0)
 
         st.caption("Costa nacional ativa" if land_geojson else "Sem linha de costa (rode scripts/migrar_estrutura_planos.py)")
         run_reg_clicked = st.button("Baixar Grade 2D e Executar", type="primary", use_container_width=True)
 
-    tab_rmap, tab_robs, tab_rais, tab_rexport = st.tabs(
+    tab_rmap, tab_robs, tab_rs1, tab_rais, tab_rexport = st.tabs(
         [
             "Mapa Situacional (Regional)",
             "Observações (Campo / SAR)",
+            "Passagens Sentinel-1 (SAR)",
             "Cruzamento AIS (Offline)",
             "Resultados e Exportação Situacional",
         ]
@@ -1128,28 +1189,31 @@ else:
     if run_reg_clicked:
         obs_df_cur = st.session_state.obs_df
         src = st.session_state.reg_seed_source
+        ref_dt_now = datetime.combine(st.session_state.reg_date, st.session_state.reg_time)
+
         if "Toques Confirmados" in src:
-            seeds = _extract_obs_points(obs_df_cur, only_touch=True)
+            seeds = _extract_obs_records(obs_df_cur, only_touch=True)
         elif "Sentinel-1" in src:
-            seeds = _extract_obs_points(obs_df_cur, only_sar=True)
+            seeds = _extract_obs_records(obs_df_cur, only_sar=True)
         else:
-            seeds = [(float(st.session_state.lat), float(st.session_state.lon))]
+            seeds = [{"lat": float(st.session_state.lat), "lon": float(st.session_state.lon), "dt_utc": ref_dt_now, "local": "Manual"}]
 
         if not seeds:
             st.sidebar.warning("Nenhum ponto cadastrado nessa categoria — usando a coordenada manual informada.")
-            seeds = [(float(st.session_state.lat), float(st.session_state.lon))]
+            seeds = [{"lat": float(st.session_state.lat), "lon": float(st.session_state.lon), "dt_utc": ref_dt_now, "local": "Manual"}]
 
         extra_fwd = (
-            _extract_obs_points(obs_df_cur, only_sar=True)
+            _extract_obs_records(obs_df_cur, only_sar=True)
             if (st.session_state.reg_mode == "Encadeado (Regressivo → Progressivo)" and st.session_state.reg_include_sar_fwd)
             else None
         )
 
         rcfg = RegionalConfig(
             mode=st.session_state.reg_mode,
-            ref_dt_utc=datetime.combine(st.session_state.reg_date, st.session_state.reg_time),
+            ref_dt_utc=ref_dt_now,
             backward_days=int(st.session_state.reg_back_days),
             forward_days=int(st.session_state.reg_fwd_days),
+            beaching_window_h=float(st.session_state.reg_beaching_window_h),
             n_particles=int(st.session_state.reg_n_particles),
             wind_drift_factor=float(st.session_state.reg_wind_pct) / 100.0,
             wind_deflection_deg=float(st.session_state.reg_deflection),
@@ -1171,8 +1235,89 @@ else:
                 )
                 st.session_state.reg_export_cache = {}
                 st.session_state.ais_match_result = None
+                st.session_state.s1_passes = []
+                st.session_state.s1_msg = ""
         except Exception as e:
             st.error(f"Falha na modelagem regional: {e}")
+
+    # ======================== ABA PASSAGENS SENTINEL-1 (COPERNICUS DATA SPACE) ========================
+    with tab_rs1:
+        st.subheader("Busca Automática de Passagens Sentinel-1 (Radar SAR IW_GRD)")
+        st.caption(
+            "Consulta gratuita na API aberta do **Copernicus Data Space** sobre o corredor modelado. "
+            "Os *footprints* encontrados são desenhados no mapa e cada linha traz o link direto para abrir a cena em "
+            "**VV – Decibel Gamma0** no Copernicus Browser e marcar feições suspeitas."
+        )
+
+        reg_res_s1 = st.session_state.reg_result
+        if not reg_res_s1:
+            st.info("Execute primeiro uma modelagem regional para definir automaticamente a área e a janela de busca do Sentinel-1.")
+        else:
+            default_s1_start = (
+                reg_res_s1["backward"]["end_dt_utc"].date() - timedelta(days=1)
+                if reg_res_s1.get("backward")
+                else reg_res_s1["ref_dt_utc"].date() - timedelta(days=5)
+            )
+            default_s1_end = reg_res_s1["ref_dt_utc"].date() + timedelta(days=1)
+
+            sc1, sc2, sc3 = st.columns([1, 1, 1])
+            s1_start_d = sc1.date_input("Início busca SAR (UTC)", value=default_s1_start, format="DD/MM/YYYY", key="s1_start_d")
+            s1_end_d = sc2.date_input("Fim busca SAR (UTC)", value=default_s1_end, format="DD/MM/YYYY", key="s1_end_d")
+            s1_max = sc3.slider("Máx. cenas", 5, 40, 20, 5, key="s1_max")
+
+            if st.button("Buscar Passagens Sentinel-1 sobre o Corredor", type="primary", use_container_width=True):
+                search_bbox = reg_res_s1["grid_info"].get("corridor_bbox", reg_res_s1["grid_info"]["bbox"])
+                target_gj = (
+                    reg_res_s1["backward"]["corridor_geojson"]
+                    if reg_res_s1.get("backward")
+                    else (reg_res_s1["forward"]["corridor_geojson"] if reg_res_s1.get("forward") else None)
+                )
+                eo_pt = (reg_res_s1["estimated_origin"]["lat"], reg_res_s1["estimated_origin"]["lon"]) if reg_res_s1.get("estimated_origin") else None
+
+                with st.spinner("Consultando catálogo aberto do Copernicus Data Space (Sentinel-1 IW_GRD)..."):
+                    passes, s1_msg = search_sentinel1_passes(
+                        bbox=search_bbox,
+                        start_dt_utc=datetime.combine(s1_start_d, time(0, 0)),
+                        end_dt_utc=datetime.combine(s1_end_d, time(23, 59)),
+                        target_geojson=target_gj,
+                        origin_point=eo_pt,
+                        max_results=int(s1_max),
+                    )
+                    st.session_state.s1_passes = passes
+                    st.session_state.s1_msg = s1_msg
+
+            if st.session_state.s1_msg:
+                st.info(st.session_state.s1_msg)
+
+            if st.session_state.s1_passes:
+                df_s1 = pd.DataFrame(
+                    [
+                        {
+                            "Satélite": p["satelite"],
+                            "Data/Hora (UTC)": p["dt_label"],
+                            "Polarização": p["polarizacao"],
+                            "Cobre Origem?": "Sim" if p["cobre_origem"] else "Não",
+                            "Cobre Corredor?": "Sim" if p["cobre_corredor"] else "Não",
+                            "Abrir no Copernicus Browser": p["browser_url"],
+                            "Cena": p["nome"],
+                        }
+                        for p in st.session_state.s1_passes
+                    ]
+                )
+                st.dataframe(
+                    df_s1,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Abrir no Copernicus Browser": st.column_config.LinkColumn(
+                            "Abrir no Copernicus Browser", display_text="Visualizar VV/VH"
+                        )
+                    },
+                )
+                st.caption(
+                    "Dica: no Copernicus Browser, ative a camada **VV – Decibel Gamma0** e carregue o arquivo "
+                    "`simderiva_situacional_regional.geojson` em **Upload data** para inspecionar manchas escuras sobre o corredor."
+                )
 
     # ======================== ABA CRUZAMENTO AIS OFFLINE ========================
     with tab_rais:
@@ -1198,7 +1343,6 @@ else:
             file_name="exemplo_trilhas_ais.csv",
             mime="text/csv",
             use_container_width=True,
-            help="Gera 3 embarcações fictícias calibradas na origem da regressão atual para testar o cruzamento.",
         )
 
         if ais_file is not None:
@@ -1268,7 +1412,6 @@ else:
                     mime="application/geo+json",
                     use_container_width=True,
                 )
-                st.caption("As trilhas suspeitas e os pontos de menor aproximação (triângulos magenta) já estão exibidos na aba **Mapa Situacional (Regional)** e no PDF.")
 
     # ======================== ABA MAPA SITUACIONAL REGIONAL ========================
     with tab_rmap:
@@ -1279,6 +1422,12 @@ else:
                 st.info(ginfo["warning"])
 
             eo = reg_res.get("estimated_origin")
+            if eo and eo.get("method"):
+                if "Sem convergência" in eo["method"]:
+                    st.warning(eo["method"])
+                elif "Convergência" in eo["method"]:
+                    st.success(eo["method"])
+
             n_beach = len(reg_res["forward"]["beached_records"]) if reg_res.get("forward") else 0
 
             rm1, rm2, rm3, rm4 = st.columns(4)
@@ -1292,12 +1441,12 @@ else:
             rm4.metric(
                 "Fonte de Correntes",
                 ginfo.get("curr_source", "Open-Meteo")[:26],
-                f"{ginfo.get('curr_n_nodes', ginfo['n_nodes'])} nós | {ginfo['n_hours']}h",
+                f"{ginfo.get('curr_n_nodes', ginfo['n_nodes'])} nós | Vento {reg_res.get('wind_drift_pct', 0.5):.1f}%",
             )
         else:
             st.info(
-                "Marque os **Toques Confirmados** e/ou **Feições Sentinel-1** clicando no mapa (ou na aba Observações), "
-                "escolha a fonte de correntes (Open-Meteo ou Copernicus Marine) e clique em **Baixar Grade 2D e Executar**."
+                "Marque os **Toques Confirmados** (com a data individual de cada praia na aba Observações), "
+                "escolha **Copernicus Marine (~9 km)** e clique em **Baixar Grade 2D e Executar**."
             )
 
         click_options_reg = ["Definir Origem", "Marcar Toque Confirmado (IBAMA)", "Marcar Feição Sentinel-1 (SAR)"]
@@ -1373,7 +1522,7 @@ else:
             if eo:
                 folium.Marker(
                     [eo["lat"], eo["lon"]],
-                    tooltip=f"Origem Estimada: {eo['lat']:.5f}, {eo['lon']:.5f} ({eo['dt_label']})",
+                    tooltip=f"Origem Estimada: {eo['lat']:.5f}, {eo['lon']:.5f} ({eo['dt_label']}) | {eo.get('method', '')}",
                     icon=folium.Icon(color="green", icon="crosshairs", prefix="fa"),
                 ).add_to(m)
 
@@ -1387,6 +1536,7 @@ else:
                 tooltip="Domínio da Grade 2D",
             ).add_to(folium.FeatureGroup(name="Domínio Grade 2D", show=False).add_to(m))
 
+        _add_sentinel1_footprints(m, st.session_state.s1_passes)
         _add_ais_suspect_layers(m, st.session_state.ais_match_result, top_n=int(st.session_state.ais_top_plot))
         _add_observation_layers(m, st.session_state.obs_df)
 
@@ -1399,7 +1549,6 @@ else:
 
         folium.LayerControl().add_to(m)
         map_state = st_folium(m, width=None, height=580, returned_objects=["last_clicked"], key="reg_map")
-
 
         if map_state and map_state.get("last_clicked"):
             click_lat = round(float(map_state["last_clicked"]["lat"]), 5)
@@ -1441,6 +1590,7 @@ else:
                     reg_res, st.session_state.obs_df,
                     ais_match=st.session_state.ais_match_result,
                     top_ais=int(st.session_state.ais_top_plot),
+                    s1_passes=st.session_state.s1_passes,
                 ),
                 file_name="simderiva_situacional_regional.geojson",
                 mime="application/geo+json",
@@ -1486,6 +1636,7 @@ else:
 
             eo_txt = (
                 f"- Origem provável estimada (regressiva): {eo['dt_label']} | Lat/Lon: ({eo['lat']:.6f}; {eo['lon']:.6f})\n"
+                f"  Método: {eo.get('method', '-')}\n"
                 if eo
                 else "- Origem estimada: não executada (modo somente progressivo).\n"
             )
@@ -1497,11 +1648,19 @@ else:
                     f"- Cruzamento AIS offline: {ais_m['n_suspects']} embarcação(ões) no raio | "
                     f"Mais próxima: {top_r['Embarcação']} (MMSI {top_r['MMSI']}) a {top_r['Dist. Mín. Nuvem (km)']:.1f} km em {top_r['Encontro (UTC)']} UTC\n"
                 )
+            s1_txt = (
+                f"- Passagens Sentinel-1 IW_GRD mapeadas: {len(st.session_state.s1_passes)} "
+                f"({sum(1 for p in st.session_state.s1_passes if p['cobre_corredor'] or p['cobre_origem'])} cobrindo corredor/origem)\n"
+                if st.session_state.s1_passes
+                else ""
+            )
             dispatch_text = (
                 f"TRIAGEM EXPEDITA DE DERIVA — SIMDERIVA (IBAMA)\n"
                 f"- Referência: {reg_res['ref_dt_utc'].strftime('%d/%m/%Y %H:%M UTC')} | Modo: {reg_res['mode']}\n"
+                f"- Parâmetros: Vento {reg_res.get('wind_drift_pct', 0.5):.1f}% | Janela de encalhe: {reg_res.get('beaching_window_h', 0):.0f}h\n"
                 f"{eo_txt}"
                 f"{ais_txt}"
+                f"{s1_txt}"
                 f"- Extensão estimada da Linha de Costa em Alerta: {reg_res['alert_coast_km']:.1f} km\n"
                 f"- Fonte de correntes: {reg_res['grid_info'].get('curr_source', 'Open-Meteo Marine')}\n"
                 f"- Anexo recomendado para cruzamento AIS/SISTRAM/Sentinel-1: simderiva_situacional_regional.geojson"
