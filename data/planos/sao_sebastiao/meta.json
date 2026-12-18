@@ -1,0 +1,10 @@
+{
+  "name": "PAPOSS — Porto de São Sebastião (SP)",
+  "short_name": "PAPOSS",
+  "description": "Plano de Área do Porto Organizado de São Sebastião (Canal de São Sebastião / Ilhabela).",
+  "center_lat": -23.815,
+  "center_lon": -45.39,
+  "default_zoom": 12,
+  "poligonal_style": "paposs_anexos",
+  "ato_normativo": "Portaria MINFRA nº 584/2019 (poligonais.github.io/Sao-Sebastiao)"
+}
